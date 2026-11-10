@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rapidbot-connect = { path = "../connect" }
 rapidbot-auth.workspace = true
 rapidbot-buf.workspace = true
 rapidbot-human.workspace = true

@@ -105,7 +105,7 @@ pub enum AuthError {
 }
 
 /// A logged-in Minecraft account.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MinecraftAccount {
     pub name: String,
     pub id: Uuid,
@@ -113,6 +113,43 @@ pub struct MinecraftAccount {
     /// Chat signing keys, when [`Authenticator::login`] or
     /// [`Authenticator::refresh`] fetched them.
     pub chat_keys: Option<ChatKeys>,
+}
+
+impl std::fmt::Debug for MinecraftAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MinecraftAccount")
+            .field("name", &self.name)
+            .field("id", &self.id)
+            .field("access_token", &"[REDACTED]")
+            .field("chat_keys", &self.chat_keys.is_some())
+            .finish()
+    }
+}
+
+/// Validates an externally supplied Minecraft Services token without caching it.
+pub async fn account_from_access_token(
+    access_token: String,
+) -> Result<MinecraftAccount, AuthError> {
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    token_account(&http, &Endpoints::default(), access_token).await
+}
+
+async fn token_account(
+    http: &reqwest::Client,
+    endpoints: &Endpoints,
+    access_token: String,
+) -> Result<MinecraftAccount, AuthError> {
+    let profile = minecraft::profile(http, &endpoints.minecraft_profile, &access_token).await?;
+    let chat_keys =
+        minecraft::certificates(http, &endpoints.minecraft_certificates, &access_token).await?;
+    Ok(MinecraftAccount {
+        name: profile.name,
+        id: profile.id,
+        access_token,
+        chat_keys: Some(chat_keys),
+    })
 }
 
 pub struct Authenticator {
@@ -970,5 +1007,66 @@ mod tests {
             .unwrap();
         assert_eq!(account.access_token, "cached");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod external_token_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[tokio::test]
+    async fn external_token_profile_certificates_and_redacted_debug() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (path, body) in [
+                (
+                    "/profile",
+                    r#"{"id":"00000000000000000000000000000001","name":"Test"}"#,
+                ),
+                (
+                    "/certificates",
+                    r#"{"keyPair":{"privateKey":"secret-private","publicKey":"AQID"},"publicKeySignatureV2":"AQID","expiresAt":"2027-01-01T00:00:00Z","refreshedAfter":"2026-12-01T00:00:00Z"}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut b = [0; 1024];
+                    let n = stream.read(&mut b).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&b[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.contains(path));
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer test-secret")
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let endpoints = Endpoints {
+            minecraft_profile: format!("{base}/profile"),
+            minecraft_certificates: format!("{base}/certificates"),
+            ..Default::default()
+        };
+        let account = token_account(&reqwest::Client::new(), &endpoints, "test-secret".into())
+            .await
+            .unwrap();
+        assert_eq!(account.name, "Test");
+        assert_eq!(account.id, Uuid::from_u128(1));
+        let debug = format!("{account:?}");
+        assert!(!debug.contains("test-secret"));
+        assert!(!debug.contains("secret-private"));
+        server.await.unwrap();
     }
 }

@@ -25,6 +25,7 @@ Targets **Minecraft 26.3** (protocol 777).
 
 ## Documentation
 
+- [AFK-only build](docs/afk-build.md): a separate token-authenticated, network-only executable without the game loop or world/physics dependencies.
 - [Developer guide](docs/guide.md): building a bot on the framework.
 - [Architecture](docs/architecture.md): how the crates and threads fit together.
 - [Porting from vanilla](docs/porting.md): how behaviour is ported and verified.

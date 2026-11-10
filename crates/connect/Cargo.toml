@@ -1,0 +1,16 @@
+[package]
+name = "rapidbot-connect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hickory-resolver.workspace = true
+md-5.workspace = true
+rand.workspace = true
+rsa.workspace = true
+sha1.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
