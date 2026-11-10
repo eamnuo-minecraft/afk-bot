@@ -17,3 +17,8 @@
 
 # Exported agent/session transcripts kept in the checkout.
 /clone-rapidbot-repo-and-review-project.json
+
+/graphify-out
+/.codex
+/AGENTS.md
+/
