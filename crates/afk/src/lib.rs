@@ -390,7 +390,7 @@ async fn reconnect_loop<F, Fut>(
 ) -> Result<()>
 where
     F: FnMut(bool) -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
+    Fut: Future<Output = Result<()>>,
 {
     let mut retrying = false;
     let mut attempts = 0;

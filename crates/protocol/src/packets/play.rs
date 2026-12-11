@@ -1138,16 +1138,16 @@ pub mod serverbound {
                     removed_components,
                 } => {
                     true.encode(buf);
-                    rapidbot_buf::VarInt(*item as i32).encode(buf);
-                    rapidbot_buf::VarInt(*count).encode(buf);
-                    rapidbot_buf::VarInt(added_components.len() as i32).encode(buf);
+                    VarInt(*item as i32).encode(buf);
+                    VarInt(*count).encode(buf);
+                    VarInt(added_components.len() as i32).encode(buf);
                     for (component, hash) in added_components {
-                        rapidbot_buf::VarInt(*component as i32).encode(buf);
+                        VarInt(*component as i32).encode(buf);
                         hash.encode(buf);
                     }
-                    rapidbot_buf::VarInt(removed_components.len() as i32).encode(buf);
+                    VarInt(removed_components.len() as i32).encode(buf);
                     for component in removed_components {
-                        rapidbot_buf::VarInt(*component as i32).encode(buf);
+                        VarInt(*component as i32).encode(buf);
                     }
                 }
             }
@@ -1155,33 +1155,33 @@ pub mod serverbound {
     }
 
     impl Decode for HashedStack {
-        fn decode(buf: &mut &[u8]) -> Result<Self, rapidbot_buf::DecodeError> {
+        fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
             if !bool::decode(buf)? {
                 return Ok(Self::Empty);
             }
-            let item = rapidbot_buf::VarInt::decode(buf)?.0 as u32;
-            let count = rapidbot_buf::VarInt::decode(buf)?.0;
-            let added_count = rapidbot_buf::VarInt::decode(buf)?.0;
+            let item = VarInt::decode(buf)?.0 as u32;
+            let count = VarInt::decode(buf)?.0;
+            let added_count = VarInt::decode(buf)?.0;
             if !(0..=256).contains(&added_count) {
-                return Err(rapidbot_buf::DecodeError::Custom(
+                return Err(DecodeError::Custom(
                     "hashed stack has too many added components".into(),
                 ));
             }
             let mut added_components = Vec::with_capacity(added_count as usize);
             for _ in 0..added_count {
-                let component = rapidbot_buf::VarInt::decode(buf)?.0 as u32;
+                let component = VarInt::decode(buf)?.0 as u32;
                 let hash = i32::decode(buf)?;
                 added_components.push((component, hash));
             }
-            let removed_count = rapidbot_buf::VarInt::decode(buf)?.0;
+            let removed_count = VarInt::decode(buf)?.0;
             if !(0..=256).contains(&removed_count) {
-                return Err(rapidbot_buf::DecodeError::Custom(
+                return Err(DecodeError::Custom(
                     "hashed stack has too many removed components".into(),
                 ));
             }
             let mut removed_components = Vec::with_capacity(removed_count as usize);
             for _ in 0..removed_count {
-                removed_components.push(rapidbot_buf::VarInt::decode(buf)?.0 as u32);
+                removed_components.push(VarInt::decode(buf)?.0 as u32);
             }
             Ok(Self::Actual {
                 item,
@@ -1206,12 +1206,12 @@ pub mod serverbound {
 
     impl Encode for ClickContainer {
         fn encode(&self, buf: &mut Vec<u8>) {
-            rapidbot_buf::VarInt(self.container_id).encode(buf);
-            rapidbot_buf::VarInt(self.state_id).encode(buf);
+            VarInt(self.container_id).encode(buf);
+            VarInt(self.state_id).encode(buf);
             self.slot.encode(buf);
             self.button.encode(buf);
             self.input.encode(buf);
-            rapidbot_buf::VarInt(self.changed_slots.len() as i32).encode(buf);
+            VarInt(self.changed_slots.len() as i32).encode(buf);
             for (slot, stack) in &self.changed_slots {
                 slot.encode(buf);
                 stack.encode(buf);
@@ -1221,15 +1221,15 @@ pub mod serverbound {
     }
 
     impl Decode for ClickContainer {
-        fn decode(buf: &mut &[u8]) -> Result<Self, rapidbot_buf::DecodeError> {
-            let container_id = rapidbot_buf::VarInt::decode(buf)?.0;
-            let state_id = rapidbot_buf::VarInt::decode(buf)?.0;
+        fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
+            let container_id = VarInt::decode(buf)?.0;
+            let state_id = VarInt::decode(buf)?.0;
             let slot = i16::decode(buf)?;
             let button = i8::decode(buf)?;
             let input = ContainerInput::decode(buf)?;
-            let changed_count = rapidbot_buf::VarInt::decode(buf)?.0;
+            let changed_count = VarInt::decode(buf)?.0;
             if !(0..=128).contains(&changed_count) {
-                return Err(rapidbot_buf::DecodeError::Custom(
+                return Err(DecodeError::Custom(
                     "container click has too many changed slots".into(),
                 ));
             }

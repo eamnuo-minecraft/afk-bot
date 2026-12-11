@@ -47,7 +47,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 unsafe fn copy_to_clipboard(hwnd: HWND, text: &str) {
     let text = wide(text);
-    let memory = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(text.as_slice()));
+    let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(text.as_slice()));
     if memory.is_null() {
         return;
     }
@@ -559,7 +559,7 @@ fn worker_runtime() -> &'static tokio::runtime::Runtime {
 fn spawn_job<F, Fut>(f: F, done: impl FnOnce(Result<(), String>) + Send + 'static) -> Job
 where
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    Fut: Future<Output = Result<(), String>> + Send + 'static,
 {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let worker = worker_runtime().spawn(async move {
@@ -1470,9 +1470,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     LOGIN => ui.login(),
                     COPY => ui.copy_account(),
                     START => ui.start(),
-                    TOGGLE_LOG => ui.toggle_log(),
-                    CLEAN_LOGS => ui.clean_logs(hwnd),
-                    OPEN_LOGS => ui.open_logs(hwnd),
+                    self::TOGGLE_LOG => ui.toggle_log(),
+                    self::CLEAN_LOGS => ui.clean_logs(hwnd),
+                    self::OPEN_LOGS => ui.open_logs(hwnd),
                     START_ALL => ui.start_all(),
                     ACCOUNTS if (w >> 16) as u32 == LBN_SELCHANGE => {
                         let i = SendMessageW(ui.list, LB_GETCURSEL, 0, 0);
@@ -1547,7 +1547,7 @@ pub fn run() {
         let class = wide("RapidbotAfkWindow");
         let instance = GetModuleHandleW(null_mut());
         let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(procedure),
             hInstance: instance,
             hIcon: LoadImageW(

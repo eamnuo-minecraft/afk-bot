@@ -85,7 +85,7 @@ pub struct ByteArray(pub Vec<u8>);
 
 impl Encode for ByteArray {
     fn encode(&self, buf: &mut Vec<u8>) {
-        var::write_var_int(buf, self.0.len() as i32);
+        write_var_int(buf, self.0.len() as i32);
         buf.extend_from_slice(&self.0);
     }
 }
