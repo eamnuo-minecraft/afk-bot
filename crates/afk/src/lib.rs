@@ -1,4 +1,5 @@
 //! Network-only client: no world, physics, controller, frame loop or packet queue.
+mod server_log;
 use rapidbot_auth::MinecraftAccount;
 use rapidbot_buf::{ByteArray, Decode, Encode, Identifier};
 use rapidbot_connect::{address, crypto};
@@ -12,13 +13,20 @@ use rapidbot_protocol::{Connection, Direction, PROTOCOL_VERSION, Packet, RawPack
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
+/// Launcher notification emitted when the player has finished loading.
+pub const CONNECTED_STATUS: &str = "접속 완료 · AFK 실행 중";
 const TIMEOUT: Duration = Duration::from_secs(30);
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_RECONNECT_ATTEMPTS: u32 = 60;
 
 #[derive(Debug)]
 struct LoginRejected(String);
@@ -53,7 +61,7 @@ async fn connect_login(
     transfer: bool,
     status: &impl Fn(&str),
     spacing: Duration,
-    backoff: Duration,
+    backoff: Option<Duration>,
 ) -> Result<Connection> {
     let addr = tokio::time::timeout(TIMEOUT, address::resolve(target)).await??;
     let gate = connect_gate(addr.socket);
@@ -89,9 +97,9 @@ async fn connect_login(
                 .await?;
         match result {
             Ok(()) => return Ok(conn),
-            Err(error) if throttled(&error) && attempt < 2 => {
+            Err(error) if throttled(&error) && attempt < 2 && backoff.is_some() => {
                 drop(conn);
-                let delay = backoff * (attempt + 1);
+                let delay = backoff.unwrap() * (attempt + 1);
                 status(&format!(
                     "서버 접속 간격 제한 · {}초 후 재시도 ({}/2)",
                     delay.as_secs(),
@@ -126,7 +134,6 @@ struct Player {
     pitch: f32,
     loaded: bool,
     positioned: bool,
-    chunks_started: bool,
 }
 impl Player {
     fn teleport(
@@ -198,7 +205,9 @@ async fn settings(conn: &mut Connection) -> Result<()> {
         conn,
         &config::serverbound::ClientInformation(ClientInformation {
             view_distance: 2,
-            chat_visibility: ChatVisibility::Hidden,
+            // Hidden can make servers reject commands as well as chat.
+            // Commands-only allows /afk without requesting player chat.
+            chat_visibility: ChatVisibility::System,
             particle_status: ParticleStatus::Minimal,
             ..Default::default()
         }),
@@ -286,9 +295,10 @@ async fn login(conn: &mut Connection, account: &Account, cookies: &Cookies) -> R
     }
 }
 
-/// Runs until disconnect/error or until the caller drops this future (e.g. Ctrl+C).
+/// Reconnects after a loaded session disconnects, until retries are exhausted
+/// or the caller drops this future (e.g. Ctrl+C).
 /// Transfers are supported with bounded cookies and at most eight consecutive redirects.
-/// There is deliberately no automatic reconnect or periodic gameplay traffic.
+/// Sends /afk once after each connection finishes loading.
 pub async fn run(server: &str, account: &Account, accept_code_of_conduct: bool) -> Result<()> {
     run_with_status(server, account, accept_code_of_conduct, |_| {}).await
 }
@@ -300,6 +310,98 @@ pub async fn run_with_status(
     accept_code_of_conduct: bool,
     status: impl Fn(&str),
 ) -> Result<()> {
+    run_observed(
+        server,
+        account,
+        accept_code_of_conduct,
+        status,
+        |_| {},
+        false,
+    )
+    .await
+}
+
+/// Launcher status and server messages use separate callbacks so logs cannot change connection state.
+pub async fn run_with_logs(
+    server: &str,
+    account: &Account,
+    accept_code_of_conduct: bool,
+    status: impl Fn(&str),
+    log: impl Fn(&str),
+) -> Result<()> {
+    run_observed(server, account, accept_code_of_conduct, status, log, true).await
+}
+
+async fn run_observed(
+    server: &str,
+    account: &Account,
+    accept_code_of_conduct: bool,
+    status: impl Fn(&str),
+    log: impl Fn(&str),
+    packet_logs: bool,
+) -> Result<()> {
+    let connected = AtomicBool::new(false);
+    reconnect_loop(&connected, &status, |retrying| {
+        run_session(
+            server,
+            account,
+            accept_code_of_conduct,
+            &connected,
+            &status,
+            retrying,
+            &log,
+            packet_logs,
+        )
+    })
+    .await
+}
+
+async fn reconnect_loop<F, Fut>(
+    connected: &AtomicBool,
+    status: &impl Fn(&str),
+    mut session: F,
+) -> Result<()>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut retrying = false;
+    let mut attempts = 0;
+    loop {
+        connected.store(false, Ordering::Relaxed);
+        let error = match session(retrying).await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        if connected.load(Ordering::Relaxed) {
+            retrying = true;
+            attempts = 0;
+        }
+        if !retrying {
+            return Err(error);
+        }
+        if attempts == MAX_RECONNECT_ATTEMPTS {
+            return Err(format!("재접속 60회 실패 · 자동 재접속 중지: {error}").into());
+        }
+        attempts += 1;
+        status(&format!(
+            "연결 끊김 · 60초 후 재접속 ({attempts}/60): {error}"
+        ));
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+        status(&format!("재접속 시도 중 ({attempts}/60)"));
+    }
+}
+
+async fn run_session(
+    server: &str,
+    account: &Account,
+    accept_code_of_conduct: bool,
+    connected: &AtomicBool,
+    status: &impl Fn(&str),
+    retrying: bool,
+    log: &impl Fn(&str),
+    packet_logs: bool,
+) -> Result<()> {
     let mut target = server.to_owned();
     let mut cookies = Cookies::default();
     for transfer in 0..=8 {
@@ -308,31 +410,79 @@ pub async fn run_with_status(
             account,
             &cookies,
             transfer != 0,
-            &status,
+            status,
             Duration::from_secs(5),
-            Duration::from_secs(10),
+            (!retrying).then_some(Duration::from_secs(10)),
         )
         .await?;
         status("로그인 성공 · 서버 설정 수신 중...");
+        if packet_logs {
+            conn.writer.enable_packet_traces();
+        }
         let mut session = Session::default();
+        let mut packet = RawPacket {
+            id: 0,
+            body: Vec::new(),
+        };
         loop {
-            let packet = conn.recv().await?;
+            tokio::time::timeout(
+                Duration::from_secs(90),
+                conn.reader.recv_filtered(&mut packet, |id| {
+                    session.keep_payload(id) || (packet_logs && session.player.loaded)
+                }),
+            )
+            .await??;
             let was_loaded = session.player.loaded;
-            if let Some(next) = session
+            let was_afk_sent = session.afk_sent;
+            if packet_logs && was_loaded {
+                if let Some(line) = server_log::packet_line(
+                    session.state,
+                    Direction::Clientbound,
+                    packet.id,
+                    packet.body.len(),
+                    &packet.body,
+                ) {
+                    log(&line);
+                }
+            }
+            if session.state == State::Play && session.player.loaded {
+                if let Some(message) = server_log::message(&packet)? {
+                    log(&message);
+                }
+            }
+            let handled = session
                 .handle(
                     &mut conn,
-                    packet,
+                    &packet,
                     account,
                     &mut cookies,
                     accept_code_of_conduct,
                 )
-                .await?
-            {
+                .await;
+            if session.player.loaded && !was_loaded {
+                connected.store(true, Ordering::Relaxed);
+                status(CONNECTED_STATUS);
+            }
+            for trace in conn.writer.drain_packet_traces() {
+                if was_loaded || session.player.loaded {
+                    if let Some(line) = server_log::packet_fields_line(
+                        trace.state,
+                        Direction::Serverbound,
+                        trace.id,
+                        trace.body_len,
+                        &trace.fields,
+                    ) {
+                        log(&line);
+                    }
+                }
+            }
+            if let Some(next) = handled? {
+                status("서버 이동 중...");
                 target = next;
                 break;
             }
-            if session.player.loaded && !was_loaded {
-                status("접속 완료 · AFK 실행 중");
+            if session.afk_sent && !was_afk_sent {
+                log("명령어 전송: /afk");
             }
         }
     }
@@ -379,6 +529,7 @@ struct Session {
     bundle: bool,
     bundle_count: usize,
     chat: ChatReceipts,
+    afk_sent: bool,
 }
 impl Default for Session {
     fn default() -> Self {
@@ -388,18 +539,70 @@ impl Default for Session {
             bundle: false,
             bundle_count: 0,
             chat: ChatReceipts::default(),
+            afk_sent: false,
         }
     }
 }
 impl Session {
+    // Required protocol replies must remain reachable through this filter, even
+    // when world/entity payloads are discarded to reduce AFK CPU usage.
+    fn keep_payload(&self, id: i32) -> bool {
+        macro_rules! common {
+            ($cb:ident) => {
+                matches!(
+                    id,
+                    $cb::KeepAlive::ID
+                        | $cb::Ping::ID
+                        | $cb::Disconnect::ID
+                        | $cb::CookieRequest::ID
+                        | $cb::StoreCookie::ID
+                        | $cb::ResourcePackPush::ID
+                        | $cb::Transfer::ID
+                )
+            };
+        }
+        match self.state {
+            State::Configuration => {
+                use config::clientbound as cb;
+                common!(cb)
+                    || matches!(
+                        id,
+                        cb::ResetChat::ID
+                            | cb::SelectKnownPacks::ID
+                            | cb::CodeOfConduct::ID
+                            | cb::FinishConfiguration::ID
+                    )
+            }
+            State::Play => {
+                use play::clientbound as cb;
+                common!(cb)
+                    || matches!(
+                        id,
+                        cb::BundleDelimiter::ID
+                            | cb::SystemChat::ID
+                            | cb::Login::ID
+                            | rapidbot_protocol::ids::play::clientbound::PLAYER_CHAT
+                            | cb::Respawn::ID
+                            | cb::PlayerPosition::ID
+                            | cb::PlayerRotation::ID
+                            | cb::ChunkBatchStart::ID
+                            | cb::ChunkBatchFinished::ID
+                            | cb::StartConfiguration::ID
+                    )
+            }
+            _ => true,
+        }
+    }
+
     async fn handle(
         &mut self,
         conn: &mut Connection,
-        packet: RawPacket,
+        packet: impl std::borrow::Borrow<RawPacket>,
         account: &Account,
         cookies: &mut Cookies,
         accept_conduct: bool,
     ) -> Result<Option<String>> {
+        let packet = packet.borrow();
         validate(self.state, &packet)?;
         // Common packets have identical payloads but different state-specific IDs.
         macro_rules! common {
@@ -550,7 +753,6 @@ impl Session {
                         packet.decode::<cb::Respawn>()?;
                         self.player.loaded = false;
                         self.player.positioned = false;
-                        self.player.chunks_started = false;
                     }
                     cb::PlayerPosition::ID => {
                         let p = packet.decode::<cb::PlayerPosition>()?;
@@ -573,12 +775,6 @@ impl Session {
                             },
                         )
                         .await?;
-                    }
-                    cb::GameEvent::ID => {
-                        let p = packet.decode::<cb::GameEvent>()?;
-                        if p.event == cb::GameEvent::LEVEL_CHUNKS_LOAD_START {
-                            self.player.chunks_started = true;
-                        }
                     }
                     cb::ChunkBatchStart::ID => {
                         packet.decode::<cb::ChunkBatchStart>()?;
@@ -605,8 +801,22 @@ impl Session {
                     }
                     _ => {} // Known gameplay payloads are discarded before NBT/entity/chunk decoding.
                 }
-                if !self.player.loaded && self.player.positioned && self.player.chunks_started {
+                // No terrain is rendered here. Once the initial position is
+                // acknowledged, do not wait for an optional chunk-start event.
+                if !self.player.loaded && self.player.positioned {
                     send(conn, &sb::PlayerLoaded).await?;
+                    // Send once per connection, including after a reconnect.
+                    // Respawn and reconfiguration must not send it again.
+                    if !self.afk_sent {
+                        send(
+                            conn,
+                            &sb::ChatCommand {
+                                command: "afk".into(),
+                            },
+                        )
+                        .await?;
+                        self.afk_sent = true;
+                    }
                     self.player.loaded = true;
                 }
             }
@@ -619,6 +829,171 @@ impl Session {
 mod tests {
     use super::*;
     use tokio::net::{TcpListener, TcpStream};
+    #[tokio::test]
+    async fn required_replies_survive_compressed_receive_filter() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut client, mut server) = pair().await;
+            client.set_compression(1);
+            server.set_compression(1);
+            let mut session = Session::default();
+            let mut cookies = Cookies::default();
+            let account = Account::Offline("FilterTest".into());
+            let cases = [
+                (
+                    raw(&config::clientbound::KeepAlive { id: i64::MIN }),
+                    raw(&config::serverbound::KeepAlive { id: i64::MIN }),
+                ),
+                (
+                    raw(&config::clientbound::Ping { id: -17 }),
+                    raw(&config::serverbound::Pong { id: -17 }),
+                ),
+                (
+                    raw(&config::clientbound::CookieRequest {
+                        key: "test:missing".into(),
+                    }),
+                    raw(&config::serverbound::CookieResponse {
+                        key: "test:missing".into(),
+                        payload: None,
+                    }),
+                ),
+                (
+                    raw(&config::clientbound::SelectKnownPacks { packs: vec![] }),
+                    raw(&config::serverbound::SelectKnownPacks { packs: vec![] }),
+                ),
+                (
+                    raw(&config::clientbound::FinishConfiguration),
+                    raw(&config::serverbound::FinishConfiguration),
+                ),
+                (
+                    raw(&play::clientbound::KeepAlive { id: i64::MAX }),
+                    raw(&play::serverbound::KeepAlive { id: i64::MAX }),
+                ),
+                (
+                    raw(&play::clientbound::Ping { id: 42 }),
+                    raw(&play::serverbound::Pong { id: 42 }),
+                ),
+                (
+                    raw(&play::clientbound::CookieRequest {
+                        key: "test:missing".into(),
+                    }),
+                    raw(&play::serverbound::CookieResponse {
+                        key: "test:missing".into(),
+                        payload: None,
+                    }),
+                ),
+                (
+                    raw(&play::clientbound::ChunkBatchFinished { batch_size: 2 }),
+                    raw(&play::serverbound::ChunkBatchReceived {
+                        desired_chunks_per_tick: 1.0,
+                    }),
+                ),
+            ];
+            for (request, expected) in cases {
+                // Interleave a discarded compressed payload before every request.
+                let ignored = RawPacket {
+                    id: if session.state == State::Configuration {
+                        config::clientbound::UpdateTags::ID
+                    } else {
+                        play::clientbound::LevelChunkWithLight::ID
+                    },
+                    body: vec![0; 4096],
+                };
+                for incoming in [ignored, request] {
+                    let mut bytes = Vec::new();
+                    rapidbot_buf::VarInt(incoming.id).encode(&mut bytes);
+                    bytes.extend_from_slice(&incoming.body);
+                    server.writer.queue_raw(&bytes).unwrap();
+                    server.writer.flush().await.unwrap();
+                    let mut received = RawPacket {
+                        id: 0,
+                        body: vec![],
+                    };
+                    client
+                        .reader
+                        .recv_filtered(&mut received, |id| session.keep_payload(id))
+                        .await
+                        .unwrap();
+                    session
+                        .handle(&mut client, &received, &account, &mut cookies, false)
+                        .await
+                        .unwrap();
+                }
+                let response = server.recv().await.unwrap();
+                assert_eq!(response.id, expected.id);
+                assert_eq!(response.body, expected.body);
+            }
+        })
+        .await
+        .expect("required response timed out");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_waits_one_minute_and_stops_after_sixty_failures() {
+        let connected = AtomicBool::new(false);
+        let mut calls = 0;
+        let started = tokio::time::Instant::now();
+        let result = reconnect_loop(&connected, &|_| {}, |retrying| {
+            assert_eq!(retrying, calls > 0);
+            assert_eq!(started.elapsed(), Duration::from_secs(calls * 60));
+            connected.store(calls == 0, Ordering::Relaxed);
+            calls += 1;
+            std::future::ready(Err("server unavailable".into()))
+        })
+        .await;
+        assert_eq!(calls, 61); // Original session plus exactly 60 reconnects.
+        assert!(result.unwrap_err().to_string().contains("60회 실패"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_success_resets_the_failure_budget() {
+        let connected = AtomicBool::new(false);
+        let mut calls = 0;
+        let result = reconnect_loop(&connected, &|_| {}, |_| {
+            // Recover on retry 60, then disconnect again.
+            connected.store(calls == 0 || calls == 60, Ordering::Relaxed);
+            calls += 1;
+            std::future::ready(Err("disconnected".into()))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 121);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_does_not_retry_initial_login_failure() {
+        let connected = AtomicBool::new(false);
+        let started = tokio::time::Instant::now();
+        let mut calls = 0;
+        let result = reconnect_loop(&connected, &|_| {}, |_| {
+            calls += 1;
+            std::future::ready(Err("login rejected".into()))
+        })
+        .await;
+        assert_eq!(calls, 1);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(result.unwrap_err().to_string(), "login rejected");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_wait_can_be_cancelled_without_another_attempt() {
+        let connected = AtomicBool::new(false);
+        let mut calls = 0;
+        {
+            let future = reconnect_loop(&connected, &|_| {}, |_| {
+                calls += 1;
+                connected.store(true, Ordering::Relaxed);
+                std::future::ready(Err("disconnected".into()))
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_secs(59), future)
+                    .await
+                    .is_err()
+            );
+        }
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert_eq!(calls, 1);
+    }
+
     async fn pair() -> (Connection, Connection) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (client, server) = tokio::join!(
@@ -759,7 +1134,7 @@ mod tests {
                     false,
                     &|s| messages.lock().unwrap().push(s.to_owned()),
                     Duration::from_millis(20),
-                    Duration::from_millis(20),
+                    Some(Duration::from_millis(20)),
                 ),
             )
             .await
@@ -927,6 +1302,124 @@ mod tests {
         server_task.await.unwrap();
     }
     #[tokio::test]
+    async fn connection_reports_ready_and_sends_afk_without_chunk_start() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut conn = Connection::from_stream(stream).unwrap();
+            expect::<Intention>(&mut conn).await;
+            let hello = expect::<login::serverbound::Hello>(&mut conn).await;
+            server_send(
+                &mut conn,
+                &login::clientbound::LoginFinished {
+                    profile: login::GameProfile {
+                        id: hello.profile_id,
+                        name: hello.name,
+                        properties: vec![],
+                    },
+                    session_id: uuid::Uuid::new_v4(),
+                },
+            )
+            .await;
+            expect::<login::serverbound::LoginAcknowledged>(&mut conn).await;
+            expect::<config::serverbound::CustomPayload>(&mut conn).await;
+            assert_eq!(
+                expect::<config::serverbound::ClientInformation>(&mut conn)
+                    .await
+                    .0
+                    .chat_visibility,
+                ChatVisibility::System,
+                "ordinary servers must receive a command-enabled chat setting"
+            );
+            server_send(&mut conn, &config::clientbound::FinishConfiguration).await;
+            expect::<config::serverbound::FinishConfiguration>(&mut conn).await;
+            for id in [1, 2] {
+                server_send(
+                    &mut conn,
+                    &play::clientbound::PlayerPosition {
+                        id,
+                        change: play::PositionMoveRotation {
+                            position: play::Vec3 {
+                                x: 1.0,
+                                y: 64.0,
+                                z: 2.0,
+                            },
+                            delta_movement: Default::default(),
+                            y_rot: 0.0,
+                            x_rot: 0.0,
+                        },
+                        relatives: 0,
+                    },
+                )
+                .await;
+                expect::<play::serverbound::AcceptTeleportation>(&mut conn).await;
+                if id == 1 {
+                    expect::<play::serverbound::PlayerLoaded>(&mut conn).await;
+                    assert_eq!(
+                        expect::<play::serverbound::ChatCommand>(&mut conn)
+                            .await
+                            .command,
+                        "afk"
+                    );
+                    server_send(
+                        &mut conn,
+                        &play::clientbound::SystemChat {
+                            content: rapidbot_nbt::Tag::String("AFK enabled".into()),
+                            overlay: false,
+                        },
+                    )
+                    .await;
+                }
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), conn.recv())
+                    .await
+                    .is_err()
+            );
+        });
+        let connected = AtomicBool::new(false);
+        let messages = Mutex::new(Vec::new());
+        let logs = Mutex::new(Vec::new());
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_session(
+                &address,
+                &Account::Offline("ReadyTest".into()),
+                false,
+                &connected,
+                &|s| messages.lock().unwrap().push(s.to_owned()),
+                false,
+                &|s| logs.lock().unwrap().push(s.to_owned()),
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(result.is_err(), "test server closes the connection");
+        assert!(connected.load(Ordering::Relaxed));
+        let logs = logs.lock().unwrap();
+        assert!(logs.iter().any(|s| s == "명령어 전송: /afk"));
+        assert!(logs.iter().any(|s| s == "AFK enabled"));
+        assert!(logs.iter().any(|s| s.starts_with("[송신]")
+            && s.contains("chat_command")
+            && s.contains("command: \"afk\"")));
+        assert!(
+            logs.iter()
+                .any(|s| s.starts_with("[수신]") && s.contains("system_chat"))
+        );
+        assert_eq!(
+            messages
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.as_str() == CONNECTED_STATUS)
+                .count(),
+            1
+        );
+    }
+    #[tokio::test]
     async fn responses_reconfiguration_and_discard_over_tcp() {
         let (mut client, mut server) = pair().await;
         let mut session = Session::default();
@@ -1002,19 +1495,7 @@ mod tests {
             expect::<play::serverbound::KeepAlive>(&mut server).await.id,
             23
         );
-        session
-            .handle(
-                &mut client,
-                raw(&play::clientbound::GameEvent {
-                    event: 13,
-                    param: 0.0,
-                }),
-                &account,
-                &mut cookies,
-                false,
-            )
-            .await
-            .unwrap();
+        assert!(!session.player.loaded);
         let position = play::clientbound::PlayerPosition {
             id: 1,
             change: play::PositionMoveRotation {
@@ -1040,6 +1521,13 @@ mod tests {
             64.0
         );
         expect::<play::serverbound::PlayerLoaded>(&mut server).await;
+        assert_eq!(
+            expect::<play::serverbound::ChatCommand>(&mut server)
+                .await
+                .command,
+            "afk"
+        );
+        assert!(session.player.loaded, "ready without a chunk-start event");
         session
             .handle(&mut client, raw(&position), &account, &mut cookies, false)
             .await
@@ -1079,9 +1567,40 @@ mod tests {
             .unwrap();
         expect::<play::serverbound::ConfigurationAcknowledged>(&mut server).await;
         expect::<config::serverbound::CustomPayload>(&mut server).await;
-        expect::<config::serverbound::ClientInformation>(&mut server).await;
+        assert_eq!(
+            expect::<config::serverbound::ClientInformation>(&mut server)
+                .await
+                .0
+                .chat_visibility,
+            ChatVisibility::System,
+            "reconfiguration must keep commands enabled"
+        );
         assert_eq!(session.state, State::Configuration);
         assert!(!session.player.loaded);
+        session
+            .handle(
+                &mut client,
+                raw(&config::clientbound::FinishConfiguration),
+                &account,
+                &mut cookies,
+                false,
+            )
+            .await
+            .unwrap();
+        expect::<config::serverbound::FinishConfiguration>(&mut server).await;
+        session
+            .handle(&mut client, raw(&position), &account, &mut cookies, false)
+            .await
+            .unwrap();
+        expect::<play::serverbound::AcceptTeleportation>(&mut server).await;
+        expect::<play::serverbound::PlayerLoaded>(&mut server).await;
+        assert!(session.player.loaded);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), server.recv())
+                .await
+                .is_err(),
+            "reconfiguration must not toggle AFK off"
+        );
     }
     #[tokio::test]
     async fn transfer_cookies_and_malformed_required_packet() {

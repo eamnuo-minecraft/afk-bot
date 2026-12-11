@@ -2,6 +2,7 @@
 
 mod cipher;
 mod connection;
+pub mod diagnostics;
 pub mod frame;
 pub mod ids;
 pub mod packets;

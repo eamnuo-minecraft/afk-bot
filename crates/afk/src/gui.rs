@@ -1,8 +1,12 @@
 //! Lightweight event-driven Windows UI. Network/authentication never run on the UI thread.
 #![allow(unsafe_op_in_unsafe_fn)]
+mod uptime;
 use rapidbot_auth::{AccountStore, MinecraftAccount, StoredAccount};
-use std::{ptr::null_mut, sync::mpsc, thread};
-use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
+use std::{
+    ptr::null_mut,
+    sync::{OnceLock, mpsc},
+};
+use windows_sys::Win32::UI::Controls::{EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -11,6 +15,14 @@ use windows_sys::Win32::{
 };
 
 const LOGIN: usize = 101;
+const COPY: usize = 105;
+const DELETE: usize = 106;
+const DELETE_REQUEST: u32 = WM_APP + 2;
+const LIST_PRESS: u32 = WM_APP + 3;
+const LIST_DRAG: u32 = WM_APP + 4;
+const LIST_RELEASE: u32 = WM_APP + 5;
+const HOLD_TIMER: usize = 1;
+const HOLD_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 const START: usize = 102;
 const START_ALL: usize = 104;
 const ACCOUNTS: usize = 103;
@@ -23,25 +35,58 @@ fn target(host: &str, port: &str) -> Result<String, String> {
     let port = port
         .trim()
         .parse::<u16>()
-        .map_err(|_| "포트는 1~65535 사이의 숫자여야 합니다.")?;
+        .map_err(|_| "포트는 1~65535 사이의 숫자")?;
     if port == 0 {
-        return Err("포트는 1~65535 사이의 숫자여야 합니다.".into());
+        return Err("포트는 1~65535 사이의 숫자".into());
     }
     if host.is_empty() || host.contains(['/', '\\']) || host.chars().any(char::is_whitespace) {
-        return Err("서버 주소에 호스트 이름 또는 IP를 입력하세요.".into());
+        return Err("서버 주소에 호스트 이름 또는 IP 입력".into());
     }
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if bare.contains(':') {
         bare.parse::<std::net::Ipv6Addr>()
-            .map_err(|_| "포트는 별도 포트 입력란에 입력하세요.")?;
+            .map_err(|_| "포트는 포트 입력란에 입력")?;
         Ok(format!("[{bare}]:{port}"))
     } else {
         Ok(format!("{host}:{port}"))
     }
 }
 
+fn parse_server(address: &str) -> Result<SavedServer, String> {
+    let address = address.trim();
+    let invalid = "서버 주소를 주소:포트 형식으로 입력하세요. IPv6는 [주소]:포트를 사용하세요.";
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        let (host, suffix) = rest.split_once(']').ok_or(invalid)?;
+        host.parse::<std::net::Ipv6Addr>().map_err(|_| invalid)?;
+        let port = if suffix.is_empty() {
+            "25565"
+        } else {
+            suffix.strip_prefix(':').ok_or(invalid)?
+        };
+        (host, port)
+    } else if address.parse::<std::net::Ipv6Addr>().is_ok() {
+        (address, "25565")
+    } else {
+        address.rsplit_once(':').unwrap_or((address, "25565"))
+    };
+    if host.contains(['[', ']']) || port.is_empty() || !port.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(invalid.into());
+    }
+    target(host, port)?;
+    Ok(SavedServer {
+        host: host.into(),
+        port: port.into(),
+    })
+}
+
+fn server_target(address: &str) -> Result<String, String> {
+    let server = parse_server(address)?;
+    target(&server.host, &server.port)
+}
+
 enum Event {
     Status(usize, String),
+    Log(usize, String),
     Code(Option<usize>, String, String),
     Added(String, MinecraftAccount),
     LoginDone(Result<(), String>),
@@ -89,7 +134,7 @@ impl State {
 }
 struct Job {
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
-    worker: thread::JoinHandle<()>,
+    worker: tokio::task::JoinHandle<()>,
 }
 impl Job {
     fn stop(&mut self) {
@@ -99,22 +144,115 @@ impl Job {
     }
     fn finish(mut self) {
         self.stop();
-        let _ = self.worker.join();
+        let _ = worker_runtime().block_on(self.worker);
     }
 }
 struct Entry {
+    deleted: bool,
+    profile: Option<uuid::Uuid>,
     stored: StoredAccount,
     state: State,
     status: String,
+    logs: std::collections::VecDeque<String>,
     code: String,
-    host: String,
-    port: String,
+    server: String,
     job: Option<Job>,
 }
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct SavedServer {
     host: String,
     port: String,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct CopyProfile {
+    id: uuid::Uuid,
+    account: uuid::Uuid,
+}
+impl CopyProfile {
+    fn remove_entry(
+        root: &std::path::Path,
+        account: uuid::Uuid,
+        profile: Option<uuid::Uuid>,
+        has_other: bool,
+    ) -> Result<(), String> {
+        if let Some(profile) = profile {
+            let mut copies = Self::load(root)?;
+            copies.retain(|c| c.id != profile);
+            Self::save(root, &copies)?;
+        } else if has_other {
+            let mut hidden = hidden_accounts(root)?;
+            if !hidden.contains(&account) {
+                hidden.push(account);
+            }
+            save_json(&root.join("hidden-accounts.json"), &hidden)?;
+        }
+        Ok(())
+    }
+    fn save(root: &std::path::Path, copies: &[Self]) -> Result<(), String> {
+        save_json(&root.join("copies.json"), copies)
+    }
+    fn load(root: &std::path::Path) -> Result<Vec<Self>, String> {
+        match std::fs::read(root.join("copies.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+fn save_json(
+    path: &std::path::Path,
+    value: &(impl serde::Serialize + ?Sized),
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&temporary, bytes)
+        .and_then(|_| std::fs::rename(&temporary, path))
+        .map_err(|e| e.to_string())
+}
+fn hidden_accounts(root: &std::path::Path) -> Result<Vec<uuid::Uuid>, String> {
+    match std::fs::read(root.join("hidden-accounts.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+fn server_key(server: &str) -> String {
+    if let Ok(socket) = server.parse::<std::net::SocketAddr>() {
+        return socket.to_string();
+    }
+    let (host, port) = server.rsplit_once(':').unwrap_or((server, "25565"));
+    format!("{}:{port}", host.trim_end_matches('.').to_ascii_lowercase())
+}
+fn duplicate_target(entries: &[Entry], index: usize, server: &str) -> bool {
+    entries.iter().enumerate().any(|(i, entry)| {
+        i != index
+            && entry.stored.id == entries[index].stored.id
+            && entry.job.is_some()
+            && server_target(&entry.server).is_ok_and(|s| server_key(&s) == server_key(server))
+    })
+}
+type ConnectionKey = (uuid::Uuid, std::net::SocketAddr);
+static CONNECTIONS: OnceLock<std::sync::Mutex<std::collections::HashSet<ConnectionKey>>> =
+    OnceLock::new();
+struct ConnectionReservation(ConnectionKey);
+impl ConnectionReservation {
+    fn acquire(account: uuid::Uuid, socket: std::net::SocketAddr) -> Result<Self, String> {
+        let key = (account, socket);
+        if !CONNECTIONS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(key)
+        {
+            return Err("같은 계정이 이 서버에 접속 중입니다. 기존 연결을 중지하거나 다른 서버를 선택하세요.".into());
+        }
+        Ok(Self(key))
+    }
+}
+impl Drop for ConnectionReservation {
+    fn drop(&mut self) {
+        CONNECTIONS.get().unwrap().lock().unwrap().remove(&self.0);
+    }
 }
 impl SavedServer {
     fn load(path: &std::path::Path) -> Result<Option<Self>, String> {
@@ -141,33 +279,46 @@ impl SavedServer {
     }
 }
 impl Entry {
+    fn display_name(&self) -> String {
+        match self.profile {
+            Some(id) => format!(
+                "{} (복사 {})",
+                self.stored.name,
+                &id.simple().to_string()[..6]
+            ),
+            None => self.stored.name.clone(),
+        }
+    }
     fn prepare_saved_start(&mut self, path: &std::path::Path) -> Result<Option<String>, String> {
         if self.job.is_some() {
             return Ok(None);
         }
         let Some(saved) = SavedServer::load(path)? else {
-            self.status = "마지막 접속 서버가 없어 전체 실행에서 제외되었습니다.".into();
+            self.status = "마지막 접속 서버가 없어 전체 실행에서 제외".into();
             return Ok(None);
         };
         let server = target(&saved.host, &saved.port)?;
-        self.host = saved.host;
-        self.port = saved.port;
+        self.server = server.clone();
         Ok(Some(server))
     }
     fn server_path(&self) -> Result<std::path::PathBuf, String> {
-        Ok(store()?
-            .root()
-            .join(format!("server-{}.json", self.stored.id)))
+        Ok(store()?.root().join(format!(
+            "server-{}.json",
+            self.profile.unwrap_or(self.stored.id)
+        )))
     }
     fn restore(stored: StoredAccount) -> Self {
+        Self::restore_profile(stored, None)
+    }
+    fn restore_profile(stored: StoredAccount, profile: Option<uuid::Uuid>) -> Self {
         let mut entry = Self::new(stored);
+        entry.profile = profile;
         match entry
             .server_path()
             .and_then(|path| SavedServer::load(&path))
         {
             Ok(Some(server)) => {
-                entry.host = server.host;
-                entry.port = server.port;
+                entry.server = target(&server.host, &server.port).expect("validated saved server");
                 entry.status = "마지막 접속 서버를 불러왔습니다. 실행 버튼으로 접속하세요.".into();
             }
             Ok(None) => {}
@@ -176,22 +327,51 @@ impl Entry {
         entry
     }
     fn remember_server(&self) -> Result<(), String> {
-        SavedServer {
-            host: self.host.trim().into(),
-            port: self.port.trim().into(),
-        }
-        .save(&self.server_path()?)
+        parse_server(&self.server)?.save(&self.server_path()?)
     }
     fn new(stored: StoredAccount) -> Self {
         Self {
+            deleted: false,
+            profile: None,
             stored,
             state: State::Inactive,
-            status: "실행할 서버를 입력하세요.".into(),
+            status: "실행할 서버를 입력".into(),
+            logs: Default::default(),
             code: String::new(),
-            host: String::new(),
-            port: "25565".into(),
+            server: String::new(),
             job: None,
         }
+    }
+    fn update_status(&mut self, status: String) {
+        if self.state == State::Stopping {
+            return;
+        }
+        self.state = if status == rapidbot_afk::CONNECTED_STATUS {
+            State::Active
+        } else {
+            State::Starting
+        };
+        self.status = status;
+        self.code.clear();
+    }
+    fn append_log(&mut self, message: &str) {
+        if self.state != State::Active {
+            return;
+        }
+        for line in message.lines() {
+            self.logs.push_back(line.chars().take(2048).collect());
+            while self.logs.len() > 200 {
+                self.logs.pop_front();
+            }
+        }
+    }
+    fn status_text(&self) -> String {
+        let mut text = self.status.clone();
+        for line in &self.logs {
+            text.push_str("\r\n");
+            text.push_str(line);
+        }
+        text
     }
     fn done(&mut self, result: Result<(), String>) {
         let stopped = self.state == State::Stopping;
@@ -215,7 +395,7 @@ impl Entry {
 fn store() -> Result<AccountStore, String> {
     let root = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
-        .ok_or("LOCALAPPDATA를 찾지 못했습니다.")?
+        .ok_or("LOCALAPPDATA를 찾지 못함")?
         .join("RapidbotAfk/accounts");
     AccountStore::open(root).map_err(|e| e.to_string())
 }
@@ -224,6 +404,18 @@ async fn authenticate(
     index: Option<usize>,
     notify: &Notify,
 ) -> Result<MinecraftAccount, String> {
+    // Copies share the encrypted token cache; serialize refreshes for each alias.
+    static LOCKS: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = OnceLock::new();
+    let lock = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .entry(alias.to_owned())
+        .or_default()
+        .clone();
+    let _guard = lock.lock().await;
     let store = store()?;
     let mut auth = store.authenticator(alias).map_err(|e| e.to_string())?;
     if let Ok(id) = std::env::var("RAPIDBOT_CLIENT_ID") {
@@ -239,21 +431,25 @@ async fn authenticate(
     .await
     .map_err(|e| e.to_string())
 }
-fn spawn_job(
-    f: impl AsyncFnOnce() -> Result<(), String> + Send + 'static,
-    done: impl FnOnce(Result<(), String>) + Send + 'static,
-) -> Job {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let worker = thread::spawn(move || {
-        let result = match tokio::runtime::Builder::new_current_thread()
+fn worker_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
-        {
-            Ok(rt) => rt.block_on(async {
-                tokio::select! { biased; _ = rx => Ok(()), result = f() => result }
-            }),
-            Err(e) => Err(e.to_string()),
-        };
+            .expect("account runtime")
+    })
+}
+
+fn spawn_job<F, Fut>(f: F, done: impl FnOnce(Result<(), String>) + Send + 'static) -> Job
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let worker = worker_runtime().spawn(async move {
+        let result = tokio::select! { biased; _ = rx => Ok(()), result = f() => result };
         done(result);
     });
     Job {
@@ -262,9 +458,15 @@ fn spawn_job(
     }
 }
 struct Ui {
-    host: HWND,
-    port: HWND,
+    uptime: uptime::Shared,
+    uptime_label: HWND,
+    last_checkpoint: std::time::Instant,
+    order: Vec<usize>,
+    drag: Option<ListDrag>,
+    server: HWND,
     login: HWND,
+    copy: HWND,
+    delete: HWND,
     start: HWND,
     start_all: HWND,
     account_label: HWND,
@@ -279,6 +481,39 @@ struct Ui {
     entries: Vec<Entry>,
     selected: Option<usize>,
     login_job: Option<Job>,
+}
+struct ListDrag {
+    entry: usize,
+    pressed: std::time::Instant,
+    active: bool,
+    original: Vec<usize>,
+}
+impl ListDrag {
+    fn activate(&mut self, now: std::time::Instant) -> bool {
+        self.active |= now.saturating_duration_since(self.pressed) >= HOLD_DELAY;
+        self.active
+    }
+}
+fn restore_order(entries: &[Entry], saved: &[uuid::Uuid]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..entries.len())
+        .filter(|&i| !entries[i].deleted)
+        .collect();
+    order.sort_by_key(|&i| {
+        saved
+            .iter()
+            .position(|id| *id == entries[i].profile.unwrap_or(entries[i].stored.id))
+            .unwrap_or(usize::MAX)
+    });
+    order
+}
+fn move_entry(order: &mut Vec<usize>, entry: usize, destination: usize) {
+    if destination >= order.len() {
+        return;
+    }
+    if let Some(source) = order.iter().position(|&i| i == entry) {
+        order.remove(source);
+        order.insert(destination, entry);
+    }
 }
 unsafe fn set(hwnd: HWND, s: &str) {
     SetWindowTextW(hwnd, wide(s).as_ptr());
@@ -319,10 +554,133 @@ unsafe fn control(
 }
 
 impl Ui {
+    unsafe fn refresh_uptime(&self) {
+        let label = if self.selected.is_some() {
+            self.uptime.lock().unwrap().label(&text(self.server))
+        } else {
+            String::new()
+        };
+        if text(self.uptime_label) != label {
+            set(self.uptime_label, &label);
+        }
+    }
+    fn save_order(&self) -> Result<(), String> {
+        let ids: Vec<_> = self
+            .order
+            .iter()
+            .map(|&i| self.entries[i].profile.unwrap_or(self.entries[i].stored.id))
+            .collect();
+        save_json(&store()?.root().join("account-order.json"), &ids)
+    }
+    unsafe fn rebuild_list(&self) {
+        let top = SendMessageW(self.list, LB_GETTOPINDEX, 0, 0);
+        SendMessageW(self.list, WM_SETREDRAW, 0, 0);
+        SendMessageW(self.list, LB_RESETCONTENT, 0, 0);
+        for &i in &self.order {
+            SendMessageW(
+                self.list,
+                LB_ADDSTRING,
+                0,
+                wide(&self.entries[i].display_name()).as_ptr() as isize,
+            );
+        }
+        if let Some(row) = self
+            .selected
+            .and_then(|i| self.order.iter().position(|&j| j == i))
+        {
+            SendMessageW(self.list, LB_SETCURSEL, row, 0);
+        }
+        SendMessageW(self.list, LB_SETTOPINDEX, top as usize, 0);
+        SendMessageW(self.list, WM_SETREDRAW, 1, 0);
+        InvalidateRect(self.list, null_mut(), 1);
+    }
+    unsafe fn begin_drag(&mut self, point: LPARAM) -> bool {
+        let hit = SendMessageW(self.list, LB_ITEMFROMPOINT, 0, point) as usize;
+        if hit >> 16 != 0 {
+            return false;
+        }
+        let Some(&entry) = self.order.get(hit & 0xffff) else {
+            return false;
+        };
+        self.select(entry);
+        self.drag = Some(ListDrag {
+            entry,
+            pressed: std::time::Instant::now(),
+            active: false,
+            original: self.order.clone(),
+        });
+        true
+    }
+    unsafe fn update_drag(&mut self) {
+        let Some(drag) = &mut self.drag else {
+            return;
+        };
+        if !drag.activate(std::time::Instant::now()) {
+            return;
+        }
+        let entry = drag.entry;
+        let mut point: POINT = std::mem::zeroed();
+        GetCursorPos(&mut point);
+        ScreenToClient(self.list, &mut point);
+        let mut rect: RECT = std::mem::zeroed();
+        GetClientRect(self.list, &mut rect);
+        let top = SendMessageW(self.list, LB_GETTOPINDEX, 0, 0) as usize;
+        if point.y < 0 {
+            SendMessageW(self.list, LB_SETTOPINDEX, top.saturating_sub(1), 0);
+        } else if point.y >= rect.bottom {
+            SendMessageW(
+                self.list,
+                LB_SETTOPINDEX,
+                (top + 1).min(self.order.len().saturating_sub(1)),
+                0,
+            );
+        }
+        let x = point.x.clamp(0, rect.right.saturating_sub(1));
+        let y = point.y.clamp(0, rect.bottom.saturating_sub(1));
+        let hit = SendMessageW(self.list, LB_ITEMFROMPOINT, 0, ((y << 16) | x) as isize) as usize
+            & 0xffff;
+        if hit < self.order.len() && self.order[hit] != entry {
+            move_entry(&mut self.order, entry, hit);
+            self.rebuild_list();
+        }
+        SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+        set(
+            self.account_label,
+            &format!("{} · 순서 조절 중", self.entries[entry].display_name()),
+        );
+    }
+    unsafe fn finish_drag(&mut self, cancel: bool) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if cancel {
+            // Account additions can arrive while the mouse is held.
+            let additions: Vec<_> = self
+                .order
+                .iter()
+                .copied()
+                .filter(|i| !drag.original.contains(i))
+                .collect();
+            self.order = drag
+                .original
+                .into_iter()
+                .filter(|&i| !self.entries[i].deleted)
+                .collect();
+            self.order.extend(additions);
+            self.rebuild_list();
+        } else if drag.active && self.order != drag.original {
+            if let Err(error) = self.save_order() {
+                set(self.login_status, &format!("계정 순서 저장 오류: {error}"));
+            }
+        }
+        SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+        self.refresh();
+    }
     unsafe fn refresh(&self) {
+        self.refresh_uptime();
         ShowWindow(
             self.start_all,
-            if self.entries.is_empty() {
+            if self.entries.iter().all(|e| e.deleted) {
                 SW_HIDE
             } else {
                 SW_SHOW
@@ -330,25 +688,31 @@ impl Ui {
         );
         EnableWindow(
             self.start_all,
-            i32::from(self.entries.iter().any(|e| e.job.is_none())),
+            i32::from(self.entries.iter().any(|e| !e.deleted && e.job.is_none())),
         );
         let entry = self.selected.and_then(|i| self.entries.get(i));
-        for control in [self.host, self.port, self.start, self.server_label] {
+        EnableWindow(self.copy, i32::from(entry.is_some()));
+        EnableWindow(self.delete, i32::from(entry.is_some()));
+        for control in [self.server, self.start, self.server_label] {
             ShowWindow(control, if entry.is_some() { SW_SHOW } else { SW_HIDE });
         }
         if let Some(e) = entry {
             set(
                 self.account_label,
-                &format!("{} · {}", e.stored.name, e.state.label()),
+                &format!("{} · {}", e.display_name(), e.state.label()),
             );
-            set(self.status, &e.status);
+            let status_text = e.status_text();
+            if text(self.status) != status_text {
+                set(self.status, &status_text);
+                SendMessageW(self.status, EM_SETSEL, usize::MAX, -1);
+                SendMessageW(self.status, EM_SCROLLCARET, 0, 0);
+            }
             set(self.code, &e.code);
             set(self.start, if e.job.is_some() { "중지" } else { "실행" });
             EnableWindow(self.start, i32::from(e.state != State::Stopping));
-            EnableWindow(self.host, i32::from(e.job.is_none()));
-            EnableWindow(self.port, i32::from(e.job.is_none()));
+            EnableWindow(self.server, i32::from(e.job.is_none()));
         } else {
-            set(self.account_label, "계정 추가 버튼으로 시작하세요.");
+            set(self.account_label, "계정 추가 버튼으로 시작");
             set(self.status, "");
             set(self.code, "");
         }
@@ -364,14 +728,17 @@ impl Ui {
     }
     unsafe fn select(&mut self, index: usize) {
         if let Some(i) = self.selected {
-            self.entries[i].host = text(self.host);
-            self.entries[i].port = text(self.port);
+            self.entries[i].server = text(self.server);
         }
-        self.selected = (index < self.entries.len()).then_some(index);
+        self.selected = self
+            .entries
+            .get(index)
+            .filter(|e| !e.deleted)
+            .map(|_| index);
         if let Some(i) = self.selected {
-            set(self.host, &self.entries[i].host);
-            set(self.port, &self.entries[i].port);
-            SendMessageW(self.list, LB_SETCURSEL, i, 0);
+            set(self.server, &self.entries[i].server);
+            let row = self.order.iter().position(|&j| j == i).unwrap();
+            SendMessageW(self.list, LB_SETCURSEL, row, 0);
         }
         self.refresh();
     }
@@ -395,6 +762,92 @@ impl Ui {
         ));
         self.refresh();
     }
+    unsafe fn copy_account(&mut self) {
+        let Some(i) = self.selected else {
+            return;
+        };
+        let profile = CopyProfile {
+            id: uuid::Uuid::new_v4(),
+            account: self.entries[i].stored.id,
+        };
+        let result = store().and_then(|s| {
+            let mut copies = CopyProfile::load(s.root())?;
+            copies.push(profile.clone());
+            let bytes = serde_json::to_vec_pretty(&copies).map_err(|e| e.to_string())?;
+            let path = s.root().join("copies.json");
+            let temporary = s.root().join("copies.tmp");
+            std::fs::write(&temporary, bytes)
+                .and_then(|_| std::fs::rename(&temporary, path))
+                .map_err(|e| e.to_string())
+        });
+        if let Err(error) = result {
+            set(self.login_status, &format!("계정 복사 저장 오류: {error}"));
+            return;
+        }
+        let mut copy = Entry::new(self.entries[i].stored.clone());
+        copy.profile = Some(profile.id);
+        copy.status = "복사한 계정으로 접속할 다른 서버를 입력하세요.".into();
+        SendMessageW(
+            self.list,
+            LB_ADDSTRING,
+            0,
+            wide(&copy.display_name()).as_ptr() as isize,
+        );
+        self.entries.push(copy);
+        self.order.push(self.entries.len() - 1);
+        self.select(self.entries.len() - 1);
+    }
+    unsafe fn delete_account(&mut self) {
+        let Some(i) = self.selected else {
+            return;
+        };
+        // Keep indices stable: queued worker events must never target another entry.
+        if let Some(job) = self.entries[i].job.take() {
+            job.finish();
+        }
+        let result = store().and_then(|s| {
+            let entry = &self.entries[i];
+            let has_other = self
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(j, e)| j != i && !e.deleted && e.stored.id == entry.stored.id);
+            CopyProfile::remove_entry(s.root(), entry.stored.id, entry.profile, has_other)?;
+            if !has_other {
+                // remove() can report keyring cleanup failure after removing the index.
+                if let Err(error) = s.remove(&entry.stored.alias) {
+                    if s.list()
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .any(|a| a.alias == entry.stored.alias)
+                    {
+                        return Err(error.to_string());
+                    }
+                    set(
+                        self.login_status,
+                        &format!("계정 삭제됨 · 인증 키 정리 오류: {error}"),
+                    );
+                }
+            }
+            if let Ok(path) = entry.server_path() {
+                let _ = std::fs::remove_file(path);
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.entries[i].done(Ok(()));
+            set(self.login_status, &format!("계정 삭제 오류: {error}"));
+            self.refresh();
+            return;
+        }
+        let row = self.order.iter().position(|&j| j == i).unwrap();
+        self.order.remove(row);
+        self.entries[i].deleted = true;
+        self.selected = None;
+        SendMessageW(self.list, LB_DELETESTRING, row, 0);
+        let next = self.order.first().copied().unwrap_or(usize::MAX);
+        self.select(next);
+    }
     unsafe fn start(&mut self) {
         let Some(i) = self.selected else {
             return;
@@ -407,7 +860,7 @@ impl Ui {
             self.refresh();
             return;
         }
-        let server = match target(&text(self.host), &text(self.port)) {
+        let server = match server_target(&text(self.server)) {
             Ok(s) => s,
             Err(error) => {
                 e.state = State::Error;
@@ -416,8 +869,7 @@ impl Ui {
                 return;
             }
         };
-        e.host = text(self.host);
-        e.port = text(self.port);
+        e.server = text(self.server);
         self.launch(i, server);
         self.refresh();
     }
@@ -425,8 +877,11 @@ impl Ui {
         let mut started = 0;
         let mut skipped = 0;
         let mut errors = 0;
-        for i in 0..self.entries.len() {
+        for i in self.order.clone() {
             let e = &mut self.entries[i];
+            if e.deleted {
+                continue;
+            }
             if e.job.is_some() {
                 skipped += 1;
                 continue;
@@ -436,8 +891,11 @@ impl Ui {
                 .and_then(|path| e.prepare_saved_start(&path));
             match result {
                 Ok(Some(server)) => {
-                    self.launch(i, server);
-                    started += 1;
+                    if self.launch(i, server) {
+                        started += 1;
+                    } else {
+                        errors += 1;
+                    }
                 }
                 Ok(None) => skipped += 1,
                 Err(error) => {
@@ -449,52 +907,89 @@ impl Ui {
         }
         if let Some(i) = self.selected {
             if self.entries[i].job.is_some() {
-                set(self.host, &self.entries[i].host);
-                set(self.port, &self.entries[i].port);
+                set(self.server, &self.entries[i].server);
             }
         }
         if self.login_job.is_none() {
             set(
                 self.login_status,
-                &format!("전체 실행: {started}개 접속 시작 · {skipped}개 제외 · {errors}개 오류"),
+                &format!("{started}개 접속 / {skipped}개 제외 / {errors}개 오류"),
             );
         }
         self.refresh();
     }
-    fn launch(&mut self, i: usize, server: String) {
+    fn launch(&mut self, i: usize, server: String) -> bool {
+        if duplicate_target(&self.entries, i, &server) {
+            self.entries[i].state = State::Error;
+            self.entries[i].status = "같은 계정이 이 서버에 접속 중입니다. 다른 서버를 입력하거나 기존 연결을 중지하세요.".into();
+            return false;
+        }
         let e = &mut self.entries[i];
         if e.job.is_some() {
-            return;
+            return false;
         }
         e.state = State::Starting;
         e.status = "저장된 계정으로 인증 중...".into();
+        e.logs.clear();
         e.code.clear();
         let alias = e.stored.alias.clone();
         let expected = e.stored.id;
+        let uptime = self.uptime.clone();
         let notify = self.notify.clone();
         let done = notify.clone();
         e.job = Some(spawn_job(
             async move || {
+                let connection_time = uptime::Connection::new(uptime, i, &server);
+                let address = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    rapidbot_connect::address::resolve(&server),
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+                let _reservation = ConnectionReservation::acquire(expected, address.socket)?;
                 let account = authenticate(&alias, Some(i), &notify).await?;
                 if account.id != expected {
                     return Err("선택한 계정과 로그인한 계정이 다릅니다. 선택한 계정으로 다시 로그인하세요.".into());
                 }
                 let account = rapidbot_afk::Account::Online(account);
-                rapidbot_afk::run_with_status(&server, &account, false, |s| {
-                    notify.send(Event::Status(i, s.into()))
-                })
+                rapidbot_afk::run_with_logs(
+                    &server,
+                    &account,
+                    false,
+                    |s| {
+                        connection_time.status(s);
+                        notify.send(Event::Status(i, s.into()))
+                    },
+                    |s| notify.send(Event::Log(i, s.into())),
+                )
                 .await
                 .map_err(|e| e.to_string())
             },
             move |r| done.send(Event::Done(i, r)),
         ));
+        true
     }
     unsafe fn events(&mut self) {
-        while let Ok(event) = self.rx.try_recv() {
+        let mut changed = false;
+        for _ in 0..256 {
+            let Ok(event) = self.rx.try_recv() else { break };
+            changed = true;
+            let index = match &event {
+                Event::Status(i, _)
+                | Event::Log(i, _)
+                | Event::Done(i, _)
+                | Event::Code(Some(i), _, _) => Some(*i),
+                _ => None,
+            };
+            if index.is_some_and(|i| self.entries[i].deleted) {
+                continue;
+            }
             match event {
+                Event::Log(i, message) => self.entries[i].append_log(&message),
                 Event::Status(i, s) => {
                     let e = &mut self.entries[i];
-                    if s == "접속 완료 · AFK 실행 중" {
+                    if s == rapidbot_afk::CONNECTED_STATUS {
                         if let Err(error) = e.remember_server() {
                             set(
                                 self.login_status,
@@ -502,15 +997,7 @@ impl Ui {
                             );
                         }
                     }
-                    if e.state != State::Stopping {
-                        e.state = if s == "접속 완료 · AFK 실행 중" {
-                            State::Active
-                        } else {
-                            State::Starting
-                        };
-                        e.status = s;
-                        e.code.clear();
-                    }
+                    e.update_status(s);
                 }
                 Event::Code(index, url, code) => {
                     let message = format!("인증 코드: {code}\r\n{url}");
@@ -537,12 +1024,19 @@ impl Ui {
                 }
                 Event::Added(alias, account) => {
                     // Only this UI thread writes the account index. Parallel sessions only refresh their own caches.
-                    if let Some(i) = self.entries.iter().position(|e| e.stored.id == account.id) {
+                    if let Some(i) = self
+                        .entries
+                        .iter()
+                        .position(|e| !e.deleted && e.stored.id == account.id)
+                    {
                         set(self.login_status, "이미 등록된 계정입니다.");
                         self.select(i);
                         let _ = store().and_then(|s| s.remove(&alias).map_err(|e| e.to_string()));
                     } else {
                         match store().and_then(|s| {
+                            let mut hidden = hidden_accounts(s.root())?;
+                            hidden.retain(|id| *id != account.id);
+                            save_json(&s.root().join("hidden-accounts.json"), &hidden)?;
                             s.remember(&alias, &account).map_err(|e| e.to_string())?;
                             s.list().map_err(|e| e.to_string())
                         }) {
@@ -555,6 +1049,7 @@ impl Ui {
                                         wide(&stored.name).as_ptr() as isize,
                                     );
                                     self.entries.push(Entry::restore(stored));
+                                    self.order.push(self.entries.len() - 1);
                                     self.select(self.entries.len() - 1);
                                     set(self.login_status, "계정이 추가되었습니다.");
                                 }
@@ -570,7 +1065,7 @@ impl Ui {
                     if let Err(e) = result {
                         set(self.login_status, &format!("로그인 오류: {e}"));
                     } else if text(self.login_status).contains("취소 중") {
-                        set(self.login_status, "계정 추가를 취소했습니다.");
+                        set(self.login_status, "계정 추가를 취소함");
                     }
                 }
                 Event::Done(i, result) => {
@@ -581,6 +1076,8 @@ impl Ui {
                     e.done(result);
                 }
             }
+        }
+        if changed {
             self.refresh();
         }
     }
@@ -595,7 +1092,11 @@ impl Ui {
         }
     }
     unsafe fn draw(&self, draw: &windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT) {
-        let Some(e) = self.entries.get(draw.itemID as usize) else {
+        let Some(e) = self
+            .order
+            .get(draw.itemID as usize)
+            .map(|&i| &self.entries[i])
+        else {
             return;
         };
         let selected = draw.itemState & windows_sys::Win32::UI::Controls::ODS_SELECTED != 0;
@@ -630,7 +1131,7 @@ impl Ui {
             right: r.right - 6,
             bottom: r.bottom,
         };
-        let label = wide(&format!("{} · {}", e.stored.name, e.state.label()));
+        let label = wide(&format!("{} · {}", e.display_name(), e.state.label()));
         DrawTextW(
             draw.hDC,
             label.as_ptr(),
@@ -644,20 +1145,124 @@ impl Ui {
         }
     }
 }
+unsafe extern "system" fn account_list_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE},
+        Shell::DefSubclassProc,
+    };
+    match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
+            if SendMessageW(GetParent(hwnd), LIST_PRESS, 0, l) != 0 {
+                SetCapture(hwnd);
+                SetTimer(hwnd, HOLD_TIMER, 50, None);
+            }
+            return 0;
+        }
+        WM_TIMER if w == HOLD_TIMER => {
+            if GetCapture() == hwnd {
+                SendMessageW(GetParent(hwnd), LIST_DRAG, 0, 0);
+            }
+            return 0;
+        }
+        WM_MOUSEMOVE if GetCapture() == hwnd => {
+            SendMessageW(GetParent(hwnd), LIST_DRAG, 0, 0);
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            KillTimer(hwnd, HOLD_TIMER);
+            SendMessageW(GetParent(hwnd), LIST_RELEASE, 0, 0);
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            return 0;
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS => {
+            KillTimer(hwnd, HOLD_TIMER);
+            SendMessageW(GetParent(hwnd), LIST_RELEASE, 1, 0);
+            if msg != WM_CAPTURECHANGED && GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+        }
+        WM_KEYDOWN if w == VK_ESCAPE as usize && GetCapture() == hwnd => {
+            KillTimer(hwnd, HOLD_TIMER);
+            SendMessageW(GetParent(hwnd), LIST_RELEASE, 1, 0);
+            ReleaseCapture();
+            return 0;
+        }
+        WM_KEYDOWN if GetCapture() == hwnd => {
+            return 0;
+        }
+        WM_NCDESTROY => {
+            KillTimer(hwnd, HOLD_TIMER);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+unsafe extern "system" fn delete_button_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{GetCapture, GetKeyState, VK_SHIFT},
+        Shell::DefSubclassProc,
+    };
+    let mut rect: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rect);
+    let x = (l as u16) as i16 as i32;
+    let y = ((l >> 16) as u16) as i16 as i32;
+    let delete = msg == WM_LBUTTONUP
+        && GetCapture() == hwnd
+        && GetKeyState(VK_SHIFT as i32) < 0
+        && x >= 0
+        && y >= 0
+        && x < rect.right
+        && y < rect.bottom;
+    // Ordinary BN_CLICKED (including keyboard activation) is deliberately ignored.
+    let result = DefSubclassProc(hwnd, msg, w, l);
+    if delete {
+        SendMessageW(GetParent(hwnd), DELETE_REQUEST, 0, 0);
+    }
+    result
+}
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Ui;
     if !ptr.is_null() {
         let ui = &mut *ptr;
         match msg {
+            WM_TIMER if w == 2 => {
+                if ui.last_checkpoint.elapsed() >= std::time::Duration::from_secs(30) {
+                    ui.uptime.lock().unwrap().checkpoint();
+                    ui.last_checkpoint = std::time::Instant::now();
+                }
+                ui.refresh_uptime();
+                return 0;
+            }
             WM_COMMAND => {
                 match w & 0xffff {
+                    201 if (w >> 16) as u32 == EN_CHANGE => ui.refresh_uptime(),
                     LOGIN => ui.login(),
+                    COPY => ui.copy_account(),
                     START => ui.start(),
                     START_ALL => ui.start_all(),
                     ACCOUNTS if (w >> 16) as u32 == LBN_SELCHANGE => {
                         let i = SendMessageW(ui.list, LB_GETCURSEL, 0, 0);
                         if i >= 0 {
-                            ui.select(i as usize);
+                            if let Some(&index) = ui.order.get(i as usize) {
+                                ui.select(index);
+                            }
                         }
                     }
                     _ => {}
@@ -672,8 +1277,30 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 ui.events();
                 return 0;
             }
+            DELETE_REQUEST => {
+                ui.delete_account();
+                return 0;
+            }
+            LIST_PRESS => {
+                return i32::from(ui.begin_drag(l)) as isize;
+            }
+            LIST_DRAG => {
+                ui.update_drag();
+                return 0;
+            }
+            LIST_RELEASE => {
+                ui.finish_drag(w != 0);
+                return 0;
+            }
             WM_CLOSE => {
                 ui.stop_all();
+                for entry in &mut ui.entries {
+                    if let Some(job) = entry.job.take() {
+                        job.finish();
+                    }
+                }
+                ui.uptime.lock().unwrap().checkpoint();
+                KillTimer(hwnd, 2);
                 DestroyWindow(hwnd);
                 return 0;
             }
@@ -757,18 +1384,7 @@ pub fn run() {
             0,
             wide("Malgun Gothic").as_ptr(),
         );
-        control(
-            hwnd,
-            "STATIC",
-            "계정 선택 / 실행 상태",
-            20,
-            18,
-            245,
-            28,
-            0,
-            0,
-            font,
-        );
+        control(hwnd, "STATIC", "상태", 20, 18, 245, 28, 0, 0, font);
         let list = control(
             hwnd,
             "LISTBOX",
@@ -788,6 +1404,7 @@ pub fn run() {
             font,
         );
         SendMessageW(list, LB_SETITEMHEIGHT, 0, 36);
+        windows_sys::Win32::UI::Shell::SetWindowSubclass(list, Some(account_list_proc), 1, 0);
         let login = control(
             hwnd,
             "BUTTON",
@@ -812,23 +1429,37 @@ pub fn run() {
             START_ALL,
             font,
         );
-        control(
+        let copy = control(
             hwnd,
-            "STATIC",
-            "초록: 활성화   빨강: 에러\r\n회색: 비활성화 / 연결 준비",
+            "BUTTON",
+            "계정 복사",
             20,
-            408,
-            245,
-            48,
-            0,
-            0,
+            402,
+            118,
+            36,
+            WS_TABSTOP,
+            COPY,
             font,
         );
+        let delete = control(
+            hwnd,
+            "BUTTON",
+            "계정 삭제",
+            147,
+            402,
+            118,
+            36,
+            WS_TABSTOP,
+            DELETE,
+            font,
+        );
+        windows_sys::Win32::UI::Shell::SetWindowSubclass(delete, Some(delete_button_proc), 1, 0);
+        control(hwnd, "STATIC", "shift+LMB", 147, 442, 118, 24, 0, 0, font);
         let account_label = control(hwnd, "STATIC", "", 290, 18, 490, 28, 0, 0, font);
         let server_label = control(
             hwnd,
             "STATIC",
-            "서버 주소                              포트",
+            "서버 주소 (주소:포트 · 기본 25565)",
             290,
             65,
             490,
@@ -837,32 +1468,19 @@ pub fn run() {
             0,
             font,
         );
-        let host = control(
+        let server = control(
             hwnd,
             "EDIT",
             "",
             290,
             92,
-            350,
+            490,
             30,
             WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
             201,
             font,
         );
-        let port = control(
-            hwnd,
-            "EDIT",
-            "25565",
-            655,
-            92,
-            125,
-            30,
-            WS_BORDER | WS_TABSTOP | ES_NUMBER as u32,
-            202,
-            font,
-        );
-        SendMessageW(host, EM_SETLIMITTEXT, 255, 0);
-        SendMessageW(port, EM_SETLIMITTEXT, 5, 0);
+        SendMessageW(server, EM_SETLIMITTEXT, 261, 0);
         let start = control(
             hwnd, "BUTTON", "실행", 290, 140, 490, 36, WS_TABSTOP, START, font,
         );
@@ -890,30 +1508,83 @@ pub fn run() {
             203,
             font,
         );
+        let uptime_label = control(hwnd, "STATIC", "", 290, 358, 490, 24, 0, 0, font);
         let login_status = control(
             hwnd,
             "EDIT",
             "",
             290,
-            378,
+            388,
             490,
-            82,
+            72,
             ES_READONLY as u32 | ES_MULTILINE as u32 | WS_VSCROLL,
             205,
             font,
         );
-        let entries = match store().and_then(|s| s.list().map_err(|e| e.to_string())) {
-            Ok(list) => list.into_iter().map(Entry::restore).collect(),
+        let entries: Vec<Entry> = match store().and_then(|s| s.list().map_err(|e| e.to_string())) {
+            Ok(list) => {
+                let mut entries: Vec<_> = list.iter().cloned().map(Entry::restore).collect();
+                match store()
+                    .and_then(|s| Ok((CopyProfile::load(s.root())?, hidden_accounts(s.root())?)))
+                {
+                    Ok((copies, hidden)) => {
+                        entries.retain(|e| !hidden.contains(&e.stored.id));
+                        for copy in copies {
+                            if let Some(account) = list.iter().find(|a| a.id == copy.account) {
+                                entries
+                                    .push(Entry::restore_profile(account.clone(), Some(copy.id)));
+                            }
+                        }
+                    }
+                    Err(e) => set(login_status, &format!("복사 계정 목록 오류: {e}")),
+                }
+                entries
+            }
             Err(e) => {
                 set(login_status, &format!("계정 목록 오류: {e}"));
                 Vec::new()
             }
         };
+        let saved_order: Vec<uuid::Uuid> =
+            match store().and_then(
+                |s| match std::fs::read(s.root().join("account-order.json")) {
+                    Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                    Err(e) => Err(e.to_string()),
+                },
+            ) {
+                Ok(order) => order,
+                Err(error) => {
+                    set(login_status, &format!("계정 순서 불러오기 오류: {error}"));
+                    Vec::new()
+                }
+            };
+        let order = restore_order(&entries, &saved_order);
+        let uptime_path = match store() {
+            Ok(store) => store.root().join("server-uptime.json"),
+            Err(error) => {
+                MessageBoxW(
+                    hwnd,
+                    wide(&error).as_ptr(),
+                    wide("접속시간 저장소 오류").as_ptr(),
+                    MB_OK | MB_ICONERROR,
+                );
+                DestroyWindow(hwnd);
+                DeleteObject(font);
+                return;
+            }
+        };
         let (tx, rx) = mpsc::channel();
         let mut ui = Box::new(Ui {
-            host,
-            port,
+            uptime: std::sync::Arc::new(std::sync::Mutex::new(uptime::Tracker::load(uptime_path))),
+            uptime_label,
+            last_checkpoint: std::time::Instant::now(),
+            order,
+            drag: None,
+            server,
             login,
+            copy,
+            delete,
             start,
             start_all,
             account_label,
@@ -933,7 +1604,9 @@ pub fn run() {
             login_job: None,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *ui as *mut Ui) as isize);
-        for e in &ui.entries {
+        SetTimer(hwnd, 2, 1000, None);
+        for &i in &ui.order {
+            let e = &ui.entries[i];
             SendMessageW(
                 list,
                 LB_ADDSTRING,
@@ -941,10 +1614,46 @@ pub fn run() {
                 wide(&e.stored.name).as_ptr() as isize,
             );
         }
-        ui.select(0);
+        ui.select(ui.order.first().copied().unwrap_or(usize::MAX));
         ShowWindow(hwnd, SW_SHOW);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                GetKeyState, VK_CONTROL, VK_MENU,
+            };
+            if msg.message == WM_KEYDOWN
+                && [ui.server, ui.status, ui.code, ui.login_status].contains(&msg.hwnd)
+                && GetKeyState(VK_CONTROL as i32) < 0
+                && GetKeyState(VK_MENU as i32) >= 0
+            {
+                // Handle before dialog navigation and suppress the translated control character.
+                match msg.wParam {
+                    0x41 => {
+                        SendMessageW(msg.hwnd, EM_SETSEL, 0, -1);
+                    }
+                    0x43 => {
+                        SendMessageW(msg.hwnd, WM_COPY, 0, 0);
+                    }
+                    0x56 => {
+                        SendMessageW(msg.hwnd, WM_PASTE, 0, 0);
+                    }
+                    _ => {
+                        if IsDialogMessageW(hwnd, &msg) == 0 {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        continue;
+                    }
+                }
+                continue;
+            }
+            if msg.message == WM_KEYDOWN
+                && msg.wParam == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE as usize
+                && ui.drag.is_some()
+            {
+                SendMessageW(ui.list, WM_CANCELMODE, 0, 0);
+                continue;
+            }
             if IsDialogMessageW(hwnd, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -966,6 +1675,138 @@ pub fn run() {
 mod tests {
     use super::*;
     #[test]
+    fn list_drag_activates_only_after_half_a_second() {
+        let pressed = std::time::Instant::now();
+        let mut drag = ListDrag {
+            entry: 0,
+            pressed,
+            active: false,
+            original: vec![0, 1],
+        };
+        assert!(!drag.activate(pressed + std::time::Duration::from_millis(499)));
+        assert!(drag.activate(pressed + std::time::Duration::from_millis(500)));
+    }
+    #[test]
+    fn reorder_keeps_worker_indices_and_restores_copy_order() {
+        let mut first = entry("first");
+        first.job = Some(spawn_job(async || std::future::pending().await, |_| {}));
+        let mut copy = Entry::new(first.stored.clone());
+        copy.profile = Some(uuid::Uuid::new_v4());
+        let mut deleted = entry("deleted");
+        deleted.deleted = true;
+        let mut entries = vec![first, copy, deleted, entry("new")];
+        let mut order = restore_order(&entries, &[]);
+        assert_eq!(order, vec![0, 1, 3]);
+        move_entry(&mut order, 0, 2);
+        assert_eq!(order, vec![1, 3, 0]);
+        assert!(entries[0].job.is_some());
+        assert!(entries[1].job.is_none());
+        move_entry(&mut order, 0, 0);
+        assert_eq!(order, vec![0, 1, 3]);
+        let saved = vec![
+            entries[1].profile.unwrap(),
+            uuid::Uuid::new_v4(),
+            entries[0].stored.id,
+        ];
+        assert_eq!(restore_order(&entries, &saved), vec![1, 0, 3]);
+        let root = std::env::temp_dir().join(format!("afk-order-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("account-order.json");
+        save_json(&path, &saved).unwrap();
+        let restored: Vec<uuid::Uuid> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(restore_order(&entries, &restored), vec![1, 0, 3]);
+        entries[0].job.take().unwrap().finish();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn deleting_original_preserves_copies_and_deleting_copy_preserves_siblings() {
+        let root = std::env::temp_dir().join(format!("afk-delete-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let account = uuid::Uuid::new_v4();
+        let first = CopyProfile {
+            id: uuid::Uuid::new_v4(),
+            account,
+        };
+        let second = CopyProfile {
+            id: uuid::Uuid::new_v4(),
+            account,
+        };
+        CopyProfile::save(&root, &[first.clone(), second.clone()]).unwrap();
+        CopyProfile::remove_entry(&root, account, None, true).unwrap();
+        assert_eq!(hidden_accounts(&root).unwrap(), vec![account]);
+        assert_eq!(CopyProfile::load(&root).unwrap().len(), 2);
+        CopyProfile::remove_entry(&root, account, Some(first.id), true).unwrap();
+        let remaining = CopyProfile::load(&root).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, second.id);
+        CopyProfile::remove_entry(&root, account, Some(second.id), false).unwrap();
+        assert!(CopyProfile::load(&root).unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn copies_keep_identity_but_restore_independent_servers() {
+        let original = entry("original");
+        let id = uuid::Uuid::new_v4();
+        let mut copy = Entry::new(original.stored.clone());
+        copy.profile = Some(id);
+        assert_eq!(copy.stored.alias, original.stored.alias);
+        assert_eq!(copy.stored.id, original.stored.id);
+        assert_ne!(copy.server_path().unwrap(), original.server_path().unwrap());
+        assert!(copy.server.is_empty());
+        assert!(copy.job.is_none());
+        let root = std::env::temp_dir().join(format!("afk-copies-{id}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let profiles = vec![CopyProfile {
+            id,
+            account: original.stored.id,
+        }];
+        std::fs::write(
+            root.join("copies.json"),
+            serde_json::to_vec(&profiles).unwrap(),
+        )
+        .unwrap();
+        let restored = CopyProfile::load(&root).unwrap();
+        assert_eq!(restored[0].id, id);
+        assert_eq!(restored[0].account, original.stored.id);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn duplicate_block_covers_starting_reconnecting_and_stopping_jobs() {
+        let mut original = entry("original");
+        original.server = "PLAY.example.net.".into();
+        original.job = Some(spawn_job(async || std::future::pending().await, |_| {}));
+        let copy = Entry::new(original.stored.clone());
+        let other = entry("other");
+        let mut entries = vec![original, copy, other];
+        for state in [State::Starting, State::Active, State::Stopping] {
+            entries[0].state = state;
+            assert!(duplicate_target(&entries, 1, "play.example.net:25565"));
+            assert!(!duplicate_target(&entries, 1, "play.example.net:25566"));
+            assert!(!duplicate_target(&entries, 1, "other.example.net:25565"));
+            assert!(!duplicate_target(&entries, 2, "play.example.net:25565"));
+        }
+        entries[0].job.take().unwrap().finish();
+        assert!(!duplicate_target(&entries, 1, "play.example.net:25565"));
+        assert_eq!(
+            server_key("[0:0:0:0:0:0:0:1]:25565"),
+            server_key("[::1]:25565")
+        );
+    }
+    #[test]
+    fn resolved_server_reservation_is_exclusive_and_released_on_drop() {
+        let account = uuid::Uuid::new_v4();
+        let socket = "127.0.0.1:25565".parse().unwrap();
+        let reservation = ConnectionReservation::acquire(account, socket).unwrap();
+        assert!(ConnectionReservation::acquire(account, socket).is_err());
+        assert!(ConnectionReservation::acquire(uuid::Uuid::new_v4(), socket).is_ok());
+        assert!(
+            ConnectionReservation::acquire(account, "127.0.0.1:25566".parse().unwrap()).is_ok()
+        );
+        drop(reservation);
+        assert!(ConnectionReservation::acquire(account, socket).is_ok());
+    }
+    #[test]
     fn batch_start_uses_each_saved_server_and_skips_running_or_unsaved_accounts() {
         let root = std::env::temp_dir().join(format!("afk-batch-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -982,8 +1823,7 @@ mod tests {
             .save(&root.join(name))
             .unwrap();
         }
-        first.host = "unsaved-edit.example.net".into();
-        first.port = "12345".into();
+        first.server = "unsaved-edit.example.net:12345".into();
         assert_eq!(
             first
                 .prepare_saved_start(&root.join("first"))
@@ -1014,13 +1854,13 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(first.host, "one.example.net");
+        assert_eq!(first.server, "one.example.net:25565");
         assert_eq!(first.state, State::Active);
         assert!(!first.job.as_ref().unwrap().worker.is_finished());
         first.job.take().unwrap().finish();
         std::fs::write(root.join("broken"), b"invalid json").unwrap();
         assert!(second.prepare_saved_start(&root.join("broken")).is_err());
-        assert_eq!(second.host, "two.example.net");
+        assert_eq!(second.server, "two.example.net:25566");
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -1069,6 +1909,46 @@ mod tests {
         })
     }
     #[test]
+    fn connected_notification_updates_state_and_respects_stop() {
+        let mut account = entry("first");
+        account.update_status("로그인 성공 · 서버 설정 수신 중...".into());
+        assert_eq!(account.state, State::Starting);
+        account.code = "old authentication code".into();
+        account.update_status(rapidbot_afk::CONNECTED_STATUS.into());
+        assert_eq!(account.state, State::Active);
+        assert_eq!(account.status, rapidbot_afk::CONNECTED_STATUS);
+        assert!(account.code.is_empty());
+
+        account.state = State::Stopping;
+        account.status = "중지 중".into();
+        account.update_status(rapidbot_afk::CONNECTED_STATUS.into());
+        assert_eq!(account.state, State::Stopping);
+        assert_eq!(account.status, "중지 중");
+    }
+    #[test]
+    fn server_logs_are_bounded_and_do_not_change_account_state() {
+        let mut account = entry("first");
+        account.update_status(rapidbot_afk::CONNECTED_STATUS.into());
+        account.append_log("명령어 전송: /afk\nAFK enabled");
+        assert_eq!(
+            account.status_text(),
+            format!(
+                "{}\r\n명령어 전송: /afk\r\nAFK enabled",
+                rapidbot_afk::CONNECTED_STATUS
+            )
+        );
+        assert_eq!(account.state, State::Active);
+        assert!(entry("second").logs.is_empty());
+        for i in 0..250 {
+            account.append_log(&i.to_string());
+        }
+        assert_eq!(account.logs.len(), 200);
+        assert_eq!(account.logs.front().unwrap(), "50");
+        account.state = State::Stopping;
+        account.append_log("late message");
+        assert_eq!(account.logs.back().unwrap(), "249");
+    }
+    #[test]
     fn independent_account_results() {
         let mut first = entry("first");
         let mut second = entry("second");
@@ -1112,6 +1992,40 @@ mod tests {
             (2, Ok(()))
         );
         second.finish();
+    }
+    #[test]
+    fn combined_server_address() {
+        for (input, expected) in [
+            (" play.example.net ", "play.example.net:25565"),
+            ("play.example.net:25566", "play.example.net:25566"),
+            ("127.0.0.1:1", "127.0.0.1:1"),
+            ("[::1]:65535", "[::1]:65535"),
+            ("[::1]", "[::1]:25565"),
+            ("::1", "[::1]:25565"),
+        ] {
+            assert_eq!(server_target(input).unwrap(), expected);
+        }
+        for input in [
+            "",
+            ":25565",
+            "localhost:",
+            "localhost:0",
+            "localhost:65536",
+            "localhost:abc",
+            "localhost:+1",
+            "https://example.net",
+            "bad host:25565",
+            "[::1",
+            "[::1]extra",
+            "[localhost]:25565",
+            "localhost]",
+            "host:12:34",
+        ] {
+            assert!(server_target(input).is_err(), "{input}");
+        }
+        let saved = parse_server("[::1]:25566").unwrap();
+        assert_eq!(saved.host, "::1");
+        assert_eq!(saved.port, "25566");
     }
     #[test]
     fn server_fields() {

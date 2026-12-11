@@ -9,7 +9,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, ToSocketAddrs};
 
 use crate::frame::{FrameDecoder, FrameEncoder, FrameError};
-use crate::{Direction, Packet};
+use crate::{Direction, Packet, State};
 
 /// Vanilla's `ReadTimeoutHandler(30)`.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,12 +71,13 @@ impl Connection {
             reader: Reader {
                 stream: read,
                 decoder: FrameDecoder::default(),
-                read_buf: vec![0; 64 * 1024],
+                read_buf: vec![0; 16 * 1024],
             },
             writer: Writer {
                 stream: write,
                 encoder: FrameEncoder::default(),
                 pending: Vec::new(),
+                sent_traces: None,
             },
         })
     }
@@ -113,6 +114,29 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// Reuses the caller's body buffer and omits unwanted AFK payloads.
+    pub async fn recv_filtered(
+        &mut self,
+        packet: &mut RawPacket,
+        keep: impl Fn(i32) -> bool,
+    ) -> Result<(), ConnectionError> {
+        // Buffered traffic must not monopolize the shared account worker.
+        tokio::task::consume_budget().await;
+        loop {
+            if let Some(id) = self.decoder.next_filtered(&keep, &mut packet.body)? {
+                packet.id = id;
+                return Ok(());
+            }
+            let n = tokio::time::timeout(READ_TIMEOUT, self.stream.read(&mut self.read_buf))
+                .await
+                .map_err(|_| ConnectionError::TimedOut)??;
+            if n == 0 {
+                return Err(ConnectionError::Closed);
+            }
+            self.decoder.feed(&self.read_buf[..n]);
+        }
+    }
+
     pub async fn recv(&mut self) -> Result<RawPacket, ConnectionError> {
         loop {
             if let Some(frame) = self.decoder.next_packet()? {
@@ -144,9 +168,27 @@ pub struct Writer {
     /// Framed bytes queued but not yet written, like a Netty `write` without
     /// `flush`.
     pending: Vec<u8>,
+    sent_traces: Option<Vec<PacketTrace>>,
+}
+
+/// Bounded decoded fields of a successfully sent packet, before framing/encryption.
+pub struct PacketTrace {
+    pub state: State,
+    pub id: i32,
+    pub body_len: usize,
+    pub fields: String,
 }
 
 impl Writer {
+    pub fn enable_packet_traces(&mut self) {
+        self.sent_traces = Some(Vec::new());
+    }
+
+    pub fn drain_packet_traces(&mut self) -> impl Iterator<Item = PacketTrace> + '_ {
+        self.sent_traces
+            .iter_mut()
+            .flat_map(|traces| traces.drain(..))
+    }
     /// Frames a packet without sending it. Queued packets go out together on
     /// the next [`flush`](Self::flush), in one TCP write.
     pub fn queue<P: Packet>(&mut self, packet: &P) -> Result<(), ConnectionError> {
@@ -166,7 +208,26 @@ impl Writer {
 
     pub async fn send<P: Packet>(&mut self, packet: &P) -> Result<(), ConnectionError> {
         self.queue(packet)?;
-        self.flush().await
+        self.flush().await?;
+        if let Some(traces) = &mut self.sent_traces {
+            // Consumers drain after each handled packet; cap even if they forget.
+            if traces.len() < 64 {
+                let mut body = Vec::new();
+                packet.encode(&mut body);
+                traces.push(PacketTrace {
+                    state: P::STATE,
+                    id: P::ID,
+                    body_len: body.len(),
+                    fields: crate::diagnostics::describe_packet(
+                        P::STATE,
+                        P::DIRECTION,
+                        P::ID,
+                        &body,
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Like [`queue`](Self::queue) for a packet already serialised with

@@ -1,138 +1,58 @@
-# rapidbot
-[![creator1116/rapidbot, explained in a one-minute video](https://gitdiagram.com/api/video/file?username=creator1116&repo=rapidbot&format=poster)](https://gitdiagram.com/creator1116/rapidbot/video)
-[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/creator1116/rapidbot?utm_source=readme&utm_medium=badge)
-A headless Minecraft Java Edition bot framework in Rust, built from scratch to
-behave exactly like the vanilla client: byte-exact on the wire, tick-exact in
-physics and timing. 
+# afk-bot
 
-Targets **Minecraft 26.3** (protocol 777).
+Minecraft Java Edition 26.3(프로토콜 777) 서버의 접속을 유지하는 Rust AFK 클라이언트입니다. Windows 계정 관리 창과 토큰 기반 명령줄 실행을 제공합니다.
 
-## Layout
+## 기능
 
-| Crate | Purpose |
+- Microsoft 로그인과 암호화된 계정 저장
+- 여러 계정의 독립적인 접속·중지 및 전체 실행
+- 계정별 마지막 접속 서버 저장
+- 서버 접속 간격 조절과 로그인 제한에 대한 제한적인 재시도
+- 게임 접속 후 연결이 끊기면 1분 간격으로 최대 60회 자동 재접속
+- KeepAlive, Ping, 위치 보정, 로딩 확인, 서버 전환 등 접속 유지에 필요한 프로토콜 처리
+
+재접속에 성공하면 실패 횟수를 초기화하며, 연속 60회 실패하면 중지합니다. 중지 버튼이나 창 닫기, 명령줄의 Ctrl+C로 종료하면 재접속하지 않습니다. 최초 접속 실패는 기존 로그인 제한 재시도만 적용됩니다.
+
+월드·엔티티 시뮬레이션, 이동·전투·채굴 자동화, 경로 탐색, 입력 녹화는 포함하지 않습니다. 서버의 AFK 제한을 우회하지 않습니다.
+
+## 실행
+
+```powershell
+cargo build --release
+```
+
+Windows에서는 `target/release/rapidbot-afk.exe`를 실행해 계정을 추가하고 서버에 접속합니다. 기본 Cargo 대상은 AFK 실행 파일입니다.
+
+빌드 출력은 기본 `target/` 폴더를 사용합니다. `debug/`는 개발용, `release/`는 배포용입니다.
+실행 중인 EXE는 덮어쓸 수 없으므로, 새 버전을 빌드하기 전에 프로그램을 종료하세요.
+
+명령줄 실행, 계정 저장 위치, 지원 범위는 [AFK 사용 안내](docs/afk-build.md)를 참고하세요.
+
+## 프로젝트 구성
+
+| 크레이트 | 역할 |
 |---|---|
-| `rapidbot-buf` | Wire types (VarInt, strings, UUIDs), `Encode`/`Decode` traits |
-| `rapidbot-buf-derive` | `#[derive(Encode, Decode)]` |
-| `rapidbot-nbt` | Network NBT with Java's modified UTF-8 |
-| `rapidbot-protocol` | Framing, compression, encryption, packet IDs, packets, async connection |
-| `rapidbot-world` | Block data extracted from the jar, chunk and block entity NBT storage, vanilla-exact block collision |
-| `rapidbot-physics` | Player movement ported from vanilla: input, travel, collision, step-up, ground state |
-| `rapidbot-human` | Input models: mouse strokes, response delays, fatigue |
-| `rapidbot-auth` | Microsoft login (device code), Xbox/XSTS, Minecraft token and profile, chat keys, session join |
-| `rapidbot` | The crate to depend on: re-exports the public API and a prelude |
-| `rapidbot-recorder` | Records your own mouse and game-key input while you play, and fits a mouse profile to it |
-| `rapidbot-client` | Address resolution, login, then a vanilla-style main thread (frames, ticks, packet queue) running configuration and play; `Controller` trait, route finding, modeled input, and player/entity state |
+| `rapidbot-afk` | AFK 세션, Windows GUI, 명령줄 실행 |
+| `rapidbot-auth` | 계정 인증, 토큰 저장·갱신, 세션 인증 |
+| `rapidbot-connect` | 서버 주소 해석과 접속 암호화 지원 |
+| `rapidbot-protocol` | 패킷, 프레이밍, 압축, 암호화 |
+| `rapidbot-buf` / `rapidbot-buf-derive` | 네트워크 데이터 인코딩·디코딩 |
+| `rapidbot-nbt` | 프로토콜에서 사용하는 NBT 처리 |
 
-## Documentation
+인증 라이브러리의 계정 관리, Realms 및 채팅 서명 검증 API는 유지합니다. 별도 인증 CLI와 개발 예제 실행 파일은 빌드 대상에서 제거했습니다.
 
-- [AFK-only build](docs/afk-build.md): a separate token-authenticated, network-only executable without the game loop or world/physics dependencies.
-- [Developer guide](docs/guide.md): building a bot on the framework.
-- [Architecture](docs/architecture.md): how the crates and threads fit together.
-- [Porting from vanilla](docs/porting.md): how behaviour is ported and verified.
-- [Testing](docs/testing.md): unit tests, generated vectors, live tests.
-- [Contributing](CONTRIBUTING.md).
+## 개발 및 검증
 
-## Using it from another project
-
-Depend on the `rapidbot` crate (path or git) and drive a bot from your own
-code:
-
-```rust
-use rapidbot::prelude::*;
-
-struct MyLogic { walker: Walker }
-
-impl Controller for MyLogic {
-    fn tick(&mut self, ctx: &mut TickContext<'_>) {
-        // Called once per client tick. Say where to look and what to hold;
-        // input models and vanilla physics do the rest.
-        if self.walker.arrived() {
-            self.walker.go_to(Vec3::new(100.0, 64.0, -20.0));
-        }
-        self.walker.tick(ctx);
-    }
-}
-
-# async fn demo() {
-let config = ClientConfig::new("play.example.net", Account::Offline { name: "Steve".into() });
-let mut bot = Bot::spawn(config, MyLogic { walker: Walker::new(1) });
-while let Some(event) = bot.next_event().await {
-    match event {
-        BotEvent::Loaded => bot.chat("/home"), // uses modeled keystroke timing
-        BotEvent::Chat { name, text, .. } => println!("<{name:?}> {text}"),
-        _ => {}
-    }
-}
-# }
+```powershell
+cargo test --workspace --all-features --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo build --release -p rapidbot-afk --locked
 ```
 
-The walker plans a route (around walls, up steps, down drops, clear of
-lava) and follows it using modeled input. `ctx.chat(..)` types from inside a
-controller. `ctx.inventory` is what the player carries and wears (a jump in
-mid-air opens a worn elytra), `ctx.select_slot(n)` presses a hotbar key and
-`ctx.close_container()` closes a screen the server opened. `ctx.crosshair` is
-what the player is looking at; `ctx.hold_attack(true)` holds the left mouse
-button, which digs that block at exactly the vanilla speed for the held tool
-(`interact::aim_point` finds where to look to hit a given block).
-`ctx.entities` is every entity where the client shows it, `ctx.target` the
-one under the crosshair, and `ctx.click_attack()` clicks on it;
-`combat::Fighter` provides aim, approach, and attack-timing behavior (see
-the `fight` example).
+실행 파일 타깃은 `rapidbot-afk` 하나입니다. 나머지 크레이트는 라이브러리이며, CI는 라이브러리와 테스트도 함께 검증합니다.
 
-Server resource packs are declined by default. Set
-`config.resource_packs = ResourcePackPolicy::Accept` to answer the prompt
-with "Yes": the pack is then really downloaded, with the same HTTP request
-the Java client sends, because servers can check their pack host's log.
+프로토콜 버전을 갱신할 때는 `tools/fetch_vanilla.py`와 `tools/gen_packet_ids.py`를 사용합니다. 생성된 패킷 ID 전체 목록은 수신 패킷 검증에도 필요합니다.
 
-`crates/rapidbot/examples/embed.rs` is a complete example. Several bots can
-run in one process; each has its own main thread.
+로컬 테스트는 실제 Microsoft 로그인이나 운영 서버에서의 장시간 접속을 보증하지 않습니다. 기여 방법은 [CONTRIBUTING.md](CONTRIBUTING.md)를 참고하세요.
 
-## Recording your own input
-
-`rapidbot-recorder` is a Windows tool for fitting the input models to a real
-player. It records mouse movement, mouse buttons, and game keys only while a
-Minecraft window is focused; chat and other typing are never captured.
-
-```sh
-cargo run --release -p rapidbot-recorder -- record session.csv
-cargo run --release -p rapidbot-recorder -- analyze session.csv 0.5 > profile.json
-```
-
-Load the resulting profile with `ClientConfig::mouse_profile`. The recorder
-reports panics to Sentry by default. Set `RAPIDBOT_SENTRY_DSN` to use another
-DSN, or to an empty string to disable error reporting.
-
-## Development
-
-```sh
-python tools/fetch_vanilla.py 26.3   # vanilla jars, data reports, decompiled source → vanilla/ (gitignored)
-python tools/gen_packet_ids.py 26.3  # regenerate crates/protocol/src/ids.rs
-python tools/extract_blocks.py 26.3  # regenerate block data, attributes and Mth tables (needs javac)
-python tools/extract_items.py 26.3   # regenerate item components and decoder test vectors
-python tools/gen_clip_vectors.py 26.3  # regenerate ray cast test vectors
-cargo test --workspace
-cargo run -p rapidbot-protocol --example ping -- localhost 25565
-cargo run --release -p rapidbot-client --example join -- localhost:25565 Steve   # offline-mode server, idles
-cargo run --release -p rapidbot-client --example walk -- localhost:25565 Walker  # uses route finding
-cargo run --release -p rapidbot-client --example chat -- localhost:25565 Walker "hello" "/msg Walker hi"  # types lines into chat
-cargo run --release -p rapidbot-client --example course -- localhost:25565 Walker 130  # walks +x through water, ladders; glides when wearing an elytra
-cargo run --release -p rapidbot-client --example dig -- localhost:25565 Walker 62 150 60  # digs the listed blocks
-cargo run --release -p rapidbot-client --example fight -- localhost:25565 Walker minecraft:husk  # fights the nearest husk
-cargo run -p rapidbot-auth -- login main                        # Microsoft sign-in, encrypted cache (accounts/ is gitignored)
-cargo run -p rapidbot-auth -- refresh main                      # renew tokens without another sign-in prompt
-cargo run -p rapidbot-auth -- list                              # aliases and profiles
-cargo run -p rapidbot-auth -- status --json                     # cached token state
-cargo run --release -p rapidbot-client --example join -- play.example.net --microsoft main
-```
-
-Run bots with `--release`: tick timing is part of what servers see, and
-debug builds are too slow to keep it regular.
-
-Mojang's code is unobfuscated but **not** open source. Use it as a reference,
-write our own implementation, and never commit anything under `vanilla/`.
-
-## Use and licence
-
-Run bots only on servers where you are allowed to. See the
-[Code of Conduct](CODE_OF_CONDUCT.md). MIT licensed: see [LICENSE](LICENSE).
-
+허용된 서버에서 사용하세요. [행동 규범](CODE_OF_CONDUCT.md)과 [MIT 라이선스](LICENSE)를 따릅니다.

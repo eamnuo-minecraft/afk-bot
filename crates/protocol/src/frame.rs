@@ -123,6 +123,9 @@ impl FrameDecoder {
     pub fn feed(&mut self, data: &[u8]) {
         if self.pos > 0 && self.pos == self.buf.len() {
             self.buf.clear();
+            if self.buf.capacity() > 256 * 1024 {
+                self.buf.shrink_to(16 * 1024);
+            }
             self.pos = 0;
         } else if self.pos > 64 * 1024 {
             self.buf.drain(..self.pos);
@@ -138,6 +141,79 @@ impl FrameDecoder {
     /// Returns the next complete packet (ID + body), decompressed, if one
     /// has fully arrived.
     pub fn next_packet(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
+        let threshold = self.threshold;
+        self.next_frame()?
+            .map(|frame| Self::decompress(threshold, frame))
+            .transpose()
+    }
+
+    /// AFK receive path. Rejected payloads are deliberately not inflated or
+    /// checksum-validated; framing, ID and declared size are still checked.
+    /// Every frame is returned, even when rejected, to preserve bundle counting.
+    pub fn next_filtered(
+        &mut self,
+        keep: impl Fn(i32) -> bool,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<i32>, FrameError> {
+        let threshold = self.threshold;
+        let Some(mut frame) = self.next_frame()? else {
+            return Ok(None);
+        };
+        out.clear();
+        if out.capacity() > 256 * 1024 {
+            out.shrink_to(16 * 1024);
+        }
+        let length = if threshold.is_some() {
+            VarInt::decode(&mut frame)?.0
+        } else {
+            0
+        };
+        if length < 0 {
+            return Err(FrameError::BadCompression("negative length".into()));
+        }
+        if length as usize > MAX_UNCOMPRESSED_LEN {
+            return Err(FrameError::TooLarge(length as usize));
+        }
+        if length == 0 {
+            let id = VarInt::decode(&mut frame)?.0;
+            if keep(id) {
+                out.extend_from_slice(frame);
+            }
+            return Ok(Some(id));
+        }
+        // A tiny output slice prevents zlib from inflating a whole chunk just
+        // to discover its ID. The TCP cipher has already consumed all bytes.
+        let mut decoder = flate2::bufread::ZlibDecoder::new(frame);
+        let mut prefix = [0u8; 5];
+        for index in 0..5 {
+            decoder
+                .read_exact(&mut prefix[index..index + 1])
+                .map_err(|e| FrameError::BadCompression(e.to_string()))?;
+            if prefix[index] & 0x80 == 0 {
+                let used = index + 1;
+                if used > length as usize {
+                    return Err(FrameError::BadCompression(
+                        "ID exceeds declared length".into(),
+                    ));
+                }
+                let id = VarInt::decode(&mut &prefix[..used])?.0;
+                if keep(id) {
+                    let expected = length as usize - used;
+                    decoder
+                        .take(expected as u64 + 1)
+                        .read_to_end(out)
+                        .map_err(|e| FrameError::BadCompression(e.to_string()))?;
+                    if out.len() != expected {
+                        return Err(FrameError::BadCompression("length mismatch".into()));
+                    }
+                }
+                return Ok(Some(id));
+            }
+        }
+        Err(FrameError::BadCompression("packet ID too wide".into()))
+    }
+
+    fn next_frame(&mut self) -> Result<Option<&[u8]>, FrameError> {
         let mut rest = &self.buf[self.pos..];
         let before = rest.len();
 
@@ -167,11 +243,11 @@ impl FrameDecoder {
 
         let frame = &rest[..len];
         self.pos += before - rest.len() + len;
-        self.decompress(frame).map(Some)
+        Ok(Some(frame))
     }
 
-    fn decompress(&self, frame: &[u8]) -> Result<Vec<u8>, FrameError> {
-        if self.threshold.is_none() {
+    fn decompress(threshold: Option<usize>, frame: &[u8]) -> Result<Vec<u8>, FrameError> {
+        if threshold.is_none() {
             return Ok(frame.to_vec());
         }
         let mut frame = frame;
@@ -203,6 +279,90 @@ impl FrameDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "manual release-mode comparison; timing is not a correctness assertion"]
+    fn benchmark_discarded_compressed_payload() {
+        let mut e = FrameEncoder::default();
+        e.set_compression(256);
+        let packet = vec![7; 1024 * 1024];
+        let mut wire = Vec::new();
+        e.encode(&packet, &mut wire).unwrap();
+        for filtered in [false, true] {
+            let mut d = FrameDecoder::default();
+            d.set_compression(256);
+            let mut body = Vec::new();
+            let start = std::time::Instant::now();
+            for _ in 0..1000 {
+                d.feed(std::hint::black_box(&wire));
+                if filtered {
+                    std::hint::black_box(d.next_filtered(|_| false, &mut body).unwrap());
+                } else {
+                    std::hint::black_box(d.next_packet().unwrap());
+                }
+            }
+            eprintln!(
+                "filtered={filtered}: {:?}, retained output capacity={}",
+                start.elapsed(),
+                body.capacity()
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_encrypted_stream_preserves_next_packet_and_reuses_body() {
+        for threshold in [-1, 0, 256] {
+            let (mut e, mut d) = (FrameEncoder::default(), FrameDecoder::default());
+            e.set_compression(threshold);
+            d.set_compression(threshold);
+            e.enable_encryption(b"0123456789abcdef");
+            d.enable_encryption(b"0123456789abcdef");
+            let mut large = vec![42; 1024 * 1024];
+            large[0] = 7;
+            let mut wire = Vec::new();
+            e.encode(&large, &mut wire).unwrap();
+            e.encode(&[8, 11, 12], &mut wire).unwrap();
+            let mut body = Vec::with_capacity(64);
+            let mut ids = Vec::new();
+            for part in wire.chunks(137) {
+                d.feed(part);
+                while let Some(id) = d.next_filtered(|id| id == 8, &mut body).unwrap() {
+                    ids.push(id);
+                    if id == 7 {
+                        assert!(body.is_empty());
+                    } else {
+                        assert_eq!(body, [11, 12]);
+                    }
+                    assert_eq!(body.capacity(), 64);
+                }
+            }
+            assert_eq!(ids, [7, 8]);
+            d.feed(&[]);
+            assert!(d.buf.capacity() <= 256 * 1024);
+        }
+    }
+
+    #[test]
+    fn filtered_discard_skips_checksum_but_required_payload_validates_it() {
+        let mut e = FrameEncoder::default();
+        e.set_compression(0);
+        let mut wire = Vec::new();
+        e.encode(&[7; 4096], &mut wire).unwrap();
+        *wire.last_mut().unwrap() ^= 0xff;
+        for keep in [false, true] {
+            let mut d = FrameDecoder::default();
+            d.set_compression(0);
+            d.feed(&wire);
+            let mut body = Vec::new();
+            let result = d.next_filtered(|_| keep, &mut body);
+            if keep {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), Some(7));
+                assert_eq!(body.capacity(), 0);
+            }
+        }
+    }
 
     fn roundtrip(enc: &mut FrameEncoder, dec: &mut FrameDecoder, packet: &[u8]) -> Vec<u8> {
         let mut wire = Vec::new();

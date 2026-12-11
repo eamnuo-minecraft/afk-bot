@@ -4,18 +4,26 @@ description = "Event-driven network-only Minecraft AFK client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "rapidbot-afk"
+autobins = false
+
+[[bin]]
+name = "rapidbot-afk"
+path = "src/main.rs"
 
 [dependencies]
 rapidbot-connect = { path = "../connect" }
 rapidbot-auth.workspace = true
 rapidbot-protocol.workspace = true
 rapidbot-buf.workspace = true
+rapidbot-nbt.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 rsa.workspace = true
 rand.workspace = true
 

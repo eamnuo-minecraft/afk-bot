@@ -4,6 +4,7 @@ description = "Minecraft protocol: framing, compression, encryption and packets"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autoexamples = false
 
 [dependencies]
 rapidbot-buf.workspace = true

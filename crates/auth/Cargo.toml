@@ -4,6 +4,8 @@ description = "Microsoft account login, Minecraft session join and chat signing 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autobins = false
+autoexamples = false
 
 [dependencies]
 aes-gcm.workspace = true
@@ -24,5 +26,4 @@ uuid.workspace = true
 percent-encoding.workspace = true
 
 [dev-dependencies]
-tracing-subscriber.workspace = true
 url.workspace = true

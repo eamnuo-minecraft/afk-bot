@@ -1,6 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = [
+    "crates/afk",
+    "crates/auth",
+    "crates/buf",
+    "crates/buf-derive",
+    "crates/connect",
+    "crates/nbt",
+    "crates/protocol",
+]
+# Normal builds/runs select the AFK app; --workspace includes support libraries.
+default-members = ["crates/afk"]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,16 +18,11 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-rapidbot = { path = "crates/rapidbot" }
 rapidbot-auth = { path = "crates/auth" }
 rapidbot-buf = { path = "crates/buf" }
-rapidbot-client = { path = "crates/client" }
-rapidbot-human = { path = "crates/human" }
 rapidbot-buf-derive = { path = "crates/buf-derive" }
 rapidbot-nbt = { path = "crates/nbt" }
-rapidbot-physics = { path = "crates/physics" }
 rapidbot-protocol = { path = "crates/protocol" }
-rapidbot-world = { path = "crates/world" }
 
 aes = "0.8"
 aes-gcm = "0.10"
@@ -34,7 +39,6 @@ quote = "1"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rsa = { version = "0.9", features = ["sha2"] }
-sentry = "0.49.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
@@ -43,14 +47,10 @@ syn = { version = "2", features = ["full"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 url = "2"
-webpki-roots = "1"
-zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib"] }
 tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "macros", "time", "sync"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
-# Dependencies (zlib especially) are too slow unoptimised: a debug build
-# stalls the main thread while chunks stream in, which skews tick timing.
+# Optimise protocol compression and cryptography in development builds.
 [profile.dev.package."*"]
 opt-level = 3
