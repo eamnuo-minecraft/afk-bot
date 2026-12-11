@@ -11,6 +11,8 @@ use crate::{AuthError, ChatKeys};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenCache {
+    /// OAuth client that issued the cached credentials. Older caches lack this.
+    pub client_id: Option<String>,
     pub msa: Option<CachedMsa>,
     pub minecraft: Option<CachedMinecraft>,
     pub chat_keys: Option<ChatKeys>,

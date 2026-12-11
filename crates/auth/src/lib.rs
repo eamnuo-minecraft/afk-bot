@@ -189,7 +189,7 @@ impl Authenticator {
         let cache = store.load()?;
         Ok(Self {
             http: reqwest::Client::builder().build()?,
-            client_id: titles::MINECRAFT_NINTENDO_SWITCH.into(),
+            client_id: titles::MINECRAFT_JAVA.into(),
             endpoints,
             store,
             cache,
@@ -203,7 +203,23 @@ impl Authenticator {
 
     /// The cached account, if the store has signed in at least once.
     pub fn cached(&self) -> Option<&CachedMinecraft> {
+        if !self.cache_matches_client() {
+            return None;
+        }
         self.cache.minecraft.as_ref()
+    }
+
+    fn cache_matches_client(&self) -> bool {
+        self.cache.client_id.as_deref() == Some(self.client_id.as_str())
+    }
+
+    fn prepare_cache(&mut self) {
+        if !self.cache_matches_client() {
+            self.cache = TokenCache {
+                client_id: Some(self.client_id.clone()),
+                ..Default::default()
+            };
+        }
     }
 
     pub fn with_client_id(mut self, client_id: impl Into<String>) -> Self {
@@ -224,6 +240,7 @@ impl Authenticator {
         &mut self,
         on_device_code: impl Fn(&DeviceCode),
     ) -> Result<MinecraftAccount, AuthError> {
+        self.prepare_cache();
         let minecraft = match &self.cache.minecraft {
             Some(mc) if mc.expires_at - REFRESH_SKEW_SECS > now_secs() => {
                 debug!("using cached Minecraft token");
@@ -278,6 +295,7 @@ impl Authenticator {
             &pkce.verifier,
         )
         .await?;
+        self.prepare_cache();
         self.cache.msa = Some(msa.clone());
         self.store.save(&self.cache)?;
 
@@ -297,9 +315,7 @@ impl Authenticator {
     pub fn cached_account(&self) -> Option<MinecraftAccount> {
         let now_secs = now_secs();
         let minecraft = self
-            .cache
-            .minecraft
-            .as_ref()
+            .cached()
             .filter(|minecraft| minecraft.expires_at > now_secs)?;
         let now_ms = now_secs * 1000;
         Some(MinecraftAccount {
@@ -318,6 +334,9 @@ impl Authenticator {
     /// `skew_secs`. Missing keys are not treated as expiring: an account can
     /// legitimately play without a chat session.
     pub fn chat_keys_expiring(&self, skew_secs: i64) -> bool {
+        if !self.cache_matches_client() {
+            return false;
+        }
         let now_ms = now_secs() * 1000;
         self.cache.chat_keys.as_ref().is_some_and(|keys| {
             keys.refreshed_after
@@ -330,9 +349,7 @@ impl Authenticator {
     /// `skew_secs`. A background task can use this before calling
     /// [`refresh`](Self::refresh).
     pub fn is_expiring(&self, skew_secs: i64) -> bool {
-        self.cache
-            .minecraft
-            .as_ref()
+        self.cached()
             .is_none_or(|mc| mc.expires_at - skew_secs <= now_secs())
     }
 
@@ -373,6 +390,9 @@ impl Authenticator {
     /// fails with [`AuthError::NoRefreshToken`] when the account has never
     /// signed in.
     pub async fn refresh(&mut self) -> Result<MinecraftAccount, AuthError> {
+        if !self.cache_matches_client() {
+            return Err(AuthError::NoRefreshToken);
+        }
         let refresh_token = self
             .cache
             .msa
@@ -669,6 +689,7 @@ mod tests {
                 .map(|(key, value)| (key.into_owned(), value.into_owned()))
                 .collect();
             assert_eq!(params["response_type"], "code");
+            assert_eq!(params["client_id"], titles::MINECRAFT_JAVA);
             assert_eq!(params["code_challenge_method"], "S256");
             assert_eq!(params["code_challenge"].len(), 43);
 
@@ -710,6 +731,7 @@ mod tests {
             ]
         );
         let cache = TokenCache::load(&path).unwrap();
+        assert_eq!(cache.client_id.as_deref(), Some(titles::MINECRAFT_JAVA));
         assert_eq!(cache.msa.unwrap().refresh_token, "new-refresh");
 
         server.abort();
@@ -721,6 +743,7 @@ mod tests {
         let (endpoints, hits, server) = mock_auth_server().await;
         let (dir, path) = temp_cache_path();
         TokenCache {
+            client_id: Some(titles::MINECRAFT_JAVA.into()),
             msa: Some(CachedMsa {
                 access_token: "old-msa".into(),
                 refresh_token: "old-refresh".into(),
@@ -770,6 +793,7 @@ mod tests {
         endpoints.microsoft_token = format!("{base}/microsoft/token-no-rotate");
         let (dir, path) = temp_cache_path();
         TokenCache {
+            client_id: Some(titles::MINECRAFT_JAVA.into()),
             msa: Some(CachedMsa {
                 access_token: "old-msa".into(),
                 refresh_token: "old-refresh".into(),
@@ -813,6 +837,7 @@ mod tests {
         endpoints.microsoft_token = format!("{base}/microsoft/token-html");
         let (dir, path) = temp_cache_path();
         TokenCache {
+            client_id: Some(titles::MINECRAFT_JAVA.into()),
             msa: Some(CachedMsa {
                 access_token: "old-msa".into(),
                 refresh_token: "old-refresh".into(),
@@ -839,6 +864,7 @@ mod tests {
         let (dir, path) = temp_cache_path();
         let now = now_secs();
         TokenCache {
+            client_id: Some(titles::MINECRAFT_JAVA.into()),
             msa: Some(CachedMsa {
                 access_token: "msa-access".into(),
                 refresh_token: "refresh".into(),
@@ -881,6 +907,7 @@ mod tests {
         let (dir, path) = temp_cache_path();
         let now = now_secs();
         TokenCache {
+            client_id: Some(titles::MINECRAFT_JAVA.into()),
             msa: Some(CachedMsa {
                 access_token: "old-msa".into(),
                 refresh_token: "refresh".into(),
@@ -920,6 +947,7 @@ mod tests {
     fn cached_account_hides_expired_chat_keys() {
         let (dir, path) = temp_cache_path();
         TokenCache {
+            client_id: Some(titles::MINECRAFT_JAVA.into()),
             minecraft: Some(CachedMinecraft {
                 access_token: "cached".into(),
                 expires_at: now_secs() + 3600,
@@ -950,6 +978,7 @@ mod tests {
     fn cached_account_requires_a_live_minecraft_token() {
         let (dir, path) = temp_cache_path();
         TokenCache {
+            client_id: Some(titles::MINECRAFT_JAVA.into()),
             minecraft: Some(CachedMinecraft {
                 access_token: "expired".into(),
                 expires_at: now_secs() - 1,
@@ -979,9 +1008,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_cache_requires_sign_in_again() {
+        let (dir, path) = temp_cache_path();
+        std::fs::write(
+            &path,
+            r#"{"msa":{"access_token":"legacy","refresh_token":"legacy","expires_at":4102444800},"minecraft":{"access_token":"legacy","expires_at":4102444800,"name":"Steve","id":"00000000-0000-0000-0000-000000000001"}}"#,
+        )
+        .unwrap();
+
+        let mut auth = Authenticator::new(&path).unwrap();
+        assert_eq!(auth.client_id, titles::MINECRAFT_JAVA);
+        assert!(auth.cached_account().is_none());
+        assert!(matches!(auth.refresh().await, Err(AuthError::NoRefreshToken)));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn login_reuses_a_valid_cached_minecraft_token() {
         let (dir, path) = temp_cache_path();
         TokenCache {
+            client_id: Some(titles::MINECRAFT_JAVA.into()),
             minecraft: Some(CachedMinecraft {
                 access_token: "cached".into(),
                 expires_at: now_secs() + 3600,

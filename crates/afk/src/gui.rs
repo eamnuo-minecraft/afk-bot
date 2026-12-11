@@ -3,20 +3,32 @@
 mod uptime;
 use rapidbot_auth::{AccountStore, MinecraftAccount, StoredAccount};
 use std::{
+    os::windows::ffi::OsStrExt,
     ptr::null_mut,
-    sync::{OnceLock, mpsc},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
-use windows_sys::Win32::UI::Controls::{EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL};
+use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::LibraryLoader::*,
+    System::{
+        DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+        LibraryLoader::*,
+        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        Ole::CF_UNICODETEXT,
+    },
     UI::{Input::KeyboardAndMouse::EnableWindow, Shell::ShellExecuteW, WindowsAndMessaging::*},
 };
 
 const LOGIN: usize = 101;
 const COPY: usize = 105;
 const DELETE: usize = 106;
+const CLEAN_LOGS: usize = 108;
+const OPEN_LOGS: usize = 109;
 const DELETE_REQUEST: u32 = WM_APP + 2;
 const LIST_PRESS: u32 = WM_APP + 3;
 const LIST_DRAG: u32 = WM_APP + 4;
@@ -24,11 +36,38 @@ const LIST_RELEASE: u32 = WM_APP + 5;
 const HOLD_TIMER: usize = 1;
 const HOLD_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 const START: usize = 102;
+const TOGGLE_LOG: usize = 107;
 const START_ALL: usize = 104;
 const ACCOUNTS: usize = 103;
 const WAKE: u32 = WM_APP + 1;
+const MAX_LOG_LINES: usize = 1_000;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+
+unsafe fn copy_to_clipboard(hwnd: HWND, text: &str) {
+    let text = wide(text);
+    let memory = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(text.as_slice()));
+    if memory.is_null() {
+        return;
+    }
+    let buffer = GlobalLock(memory).cast::<u16>();
+    if buffer.is_null() {
+        GlobalFree(memory);
+        return;
+    }
+    std::ptr::copy_nonoverlapping(text.as_ptr(), buffer, text.len());
+    GlobalUnlock(memory);
+
+    let mut copied = false;
+    if OpenClipboard(hwnd) != 0 {
+        copied =
+            EmptyClipboard() != 0 && !SetClipboardData(u32::from(CF_UNICODETEXT), memory).is_null();
+        CloseClipboard();
+    }
+    if !copied {
+        GlobalFree(memory);
+    }
 }
 fn target(host: &str, port: &str) -> Result<String, String> {
     let host = host.trim();
@@ -86,7 +125,7 @@ fn server_target(address: &str) -> Result<String, String> {
 
 enum Event {
     Status(usize, String),
-    Log(usize, String),
+    Log(usize, usize, String),
     Code(Option<usize>, String, String),
     Added(String, MinecraftAccount),
     LoginDone(Result<(), String>),
@@ -153,7 +192,9 @@ struct Entry {
     stored: StoredAccount,
     state: State,
     status: String,
+    record_logs: Arc<AtomicBool>,
     logs: std::collections::VecDeque<String>,
+    log_line_count: usize,
     code: String,
     server: String,
     job: Option<Job>,
@@ -208,6 +249,67 @@ fn save_json(
     std::fs::write(&temporary, bytes)
         .and_then(|_| std::fs::rename(&temporary, path))
         .map_err(|e| e.to_string())
+}
+#[derive(serde::Serialize)]
+struct ServerLog {
+    account: String,
+    server: String,
+    messages: Vec<String>,
+}
+
+fn save_server_logs(dir: &std::path::Path, logs: &[ServerLog]) -> Result<(), String> {
+    let recorded: Vec<_> = logs.iter().filter(|log| !log.messages.is_empty()).collect();
+    if recorded.is_empty() {
+        return Ok(());
+    }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    save_json(
+        &dir.join(format!("{timestamp}-{}.json", uuid::Uuid::new_v4())),
+        &recorded,
+    )
+}
+
+fn clean_server_logs(dir: &std::path::Path) -> std::io::Result<usize> {
+    use std::{fs, io::ErrorKind};
+
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "로그 폴더를 확인하세요.",
+            ));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    }
+    let mut removed = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some((timestamp, id)) = filename
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .and_then(|stem| stem.split_once('-'))
+        else {
+            continue;
+        };
+        if timestamp.parse::<u64>().is_ok()
+            && uuid::Uuid::parse_str(id).is_ok()
+            && entry.file_type()?.is_file()
+        {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(removed)
 }
 fn hidden_accounts(root: &std::path::Path) -> Result<Vec<uuid::Uuid>, String> {
     match std::fs::read(root.join("hidden-accounts.json")) {
@@ -336,7 +438,9 @@ impl Entry {
             stored,
             state: State::Inactive,
             status: "실행할 서버를 입력".into(),
+            record_logs: Arc::default(),
             logs: Default::default(),
+            log_line_count: 0,
             code: String::new(),
             server: String::new(),
             job: None,
@@ -360,16 +464,19 @@ impl Entry {
         }
         for line in message.lines() {
             self.logs.push_back(line.chars().take(2048).collect());
-            while self.logs.len() > 200 {
+            self.log_line_count += 1;
+            if self.logs.len() > MAX_LOG_LINES {
                 self.logs.pop_front();
             }
         }
     }
     fn status_text(&self) -> String {
+        use std::fmt::Write;
+
         let mut text = self.status.clone();
-        for line in &self.logs {
-            text.push_str("\r\n");
-            text.push_str(line);
+        let first = self.log_line_count - self.logs.len() + 1;
+        for (number, line) in (first..).zip(&self.logs) {
+            write!(text, "\r\n{number}. {line}").unwrap();
         }
         text
     }
@@ -392,12 +499,17 @@ impl Entry {
         self.code.clear();
     }
 }
-fn store() -> Result<AccountStore, String> {
-    let root = std::env::var_os("LOCALAPPDATA")
+fn data_dir() -> Result<std::path::PathBuf, String> {
+    Ok(std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .ok_or("LOCALAPPDATA를 찾지 못함")?
-        .join("RapidbotAfk/accounts");
-    AccountStore::open(root).map_err(|e| e.to_string())
+        .join("RapidbotAfk"))
+}
+fn log_dir() -> Result<std::path::PathBuf, String> {
+    Ok(data_dir()?.join("logs"))
+}
+fn store() -> Result<AccountStore, String> {
+    AccountStore::open(data_dir()?.join("accounts")).map_err(|e| e.to_string())
 }
 async fn authenticate(
     alias: &str,
@@ -418,7 +530,9 @@ async fn authenticate(
     let _guard = lock.lock().await;
     let store = store()?;
     let mut auth = store.authenticator(alias).map_err(|e| e.to_string())?;
-    if let Ok(id) = std::env::var("RAPIDBOT_CLIENT_ID") {
+    if let Ok(id) = std::env::var("RAPIDBOT_CLIENT_ID")
+        && !id.eq_ignore_ascii_case(rapidbot_auth::titles::MINECRAFT_NINTENDO_SWITCH)
+    {
         auth = auth.with_client_id(id);
     }
     auth.login(|c| {
@@ -468,6 +582,7 @@ struct Ui {
     copy: HWND,
     delete: HWND,
     start: HWND,
+    toggle_log: HWND,
     start_all: HWND,
     account_label: HWND,
     server_label: HWND,
@@ -479,6 +594,7 @@ struct Ui {
     rx: mpsc::Receiver<Event>,
     notify: Notify,
     entries: Vec<Entry>,
+    server_logs: Vec<ServerLog>,
     selected: Option<usize>,
     login_job: Option<Job>,
 }
@@ -550,7 +666,34 @@ unsafe fn control(
         null_mut(),
     );
     SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
+    if class == "BUTTON" {
+        windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(button_focus_proc), 1, 0);
+        SendMessageW(hwnd, WM_UPDATEUISTATE, HIDE_BUTTON_FOCUS, 0);
+    }
     hwnd
+}
+
+const HIDE_BUTTON_FOCUS: WPARAM = UIS_SET as WPARAM | ((UISF_HIDEFOCUS as WPARAM) << 16);
+
+unsafe extern "system" fn button_focus_proc(
+    hwnd: HWND,
+    msg: u32,
+    mut w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::Shell::DefSubclassProc;
+
+    if msg == WM_UPDATEUISTATE && w as u16 == UIS_CLEAR as u16 {
+        // Preserve updates to keyboard accelerator cues.
+        w &= !((UISF_HIDEFOCUS as WPARAM) << 16);
+    }
+    let result = DefSubclassProc(hwnd, msg, w, l);
+    if msg == WM_UPDATEUISTATE && w as u16 == UIS_INITIALIZE as u16 {
+        DefSubclassProc(hwnd, WM_UPDATEUISTATE, HIDE_BUTTON_FOCUS, 0);
+    }
+    result
 }
 
 impl Ui {
@@ -693,7 +836,7 @@ impl Ui {
         let entry = self.selected.and_then(|i| self.entries.get(i));
         EnableWindow(self.copy, i32::from(entry.is_some()));
         EnableWindow(self.delete, i32::from(entry.is_some()));
-        for control in [self.server, self.start, self.server_label] {
+        for control in [self.server, self.start, self.toggle_log, self.server_label] {
             ShowWindow(control, if entry.is_some() { SW_SHOW } else { SW_HIDE });
         }
         if let Some(e) = entry {
@@ -704,11 +847,18 @@ impl Ui {
             let status_text = e.status_text();
             if text(self.status) != status_text {
                 set(self.status, &status_text);
-                SendMessageW(self.status, EM_SETSEL, usize::MAX, -1);
-                SendMessageW(self.status, EM_SCROLLCARET, 0, 0);
+                SendMessageW(self.status, WM_VSCROLL, SB_BOTTOM as usize, 0);
             }
             set(self.code, &e.code);
             set(self.start, if e.job.is_some() { "중지" } else { "실행" });
+            set(
+                self.toggle_log,
+                if e.record_logs.load(Ordering::Relaxed) {
+                    "로그 기록 ON"
+                } else {
+                    "로그 기록 OFF"
+                },
+            );
             EnableWindow(self.start, i32::from(e.state != State::Stopping));
             EnableWindow(self.server, i32::from(e.job.is_none()));
         } else {
@@ -848,6 +998,60 @@ impl Ui {
         let next = self.order.first().copied().unwrap_or(usize::MAX);
         self.select(next);
     }
+    unsafe fn toggle_log(&mut self) {
+        if let Some(i) = self.selected {
+            self.entries[i]
+                .record_logs
+                .fetch_xor(true, Ordering::Relaxed);
+            self.refresh();
+        }
+    }
+    unsafe fn clean_logs(&self, hwnd: HWND) {
+        if MessageBoxW(
+            hwnd,
+            wide("이전에 저장한 로그 파일을 모두 삭제할까요?").as_ptr(),
+            wide("로그 파일 정리").as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) != IDYES
+        {
+            return;
+        }
+        let message = match log_dir()
+            .and_then(|dir| clean_server_logs(&dir).map_err(|error| error.to_string()))
+        {
+            Ok(0) => "삭제할 로그 파일이 없습니다.".into(),
+            Ok(count) => format!("로그 파일 {count}개를 삭제했습니다."),
+            Err(error) => format!("로그 파일 정리 오류: {error}"),
+        };
+        set(self.login_status, &message);
+    }
+    unsafe fn open_logs(&self, hwnd: HWND) {
+        let dir = match log_dir().and_then(|dir| {
+            std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+            Ok(dir)
+        }) {
+            Ok(dir) => dir,
+            Err(error) => {
+                set(self.login_status, &format!("로그 폴더 열기 오류: {error}"));
+                return;
+            }
+        };
+        let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let result = ShellExecuteW(
+            hwnd,
+            wide("explore").as_ptr(),
+            path.as_ptr(),
+            null_mut(),
+            null_mut(),
+            SW_SHOWNORMAL,
+        ) as isize;
+        if result <= 32 {
+            set(
+                self.login_status,
+                &format!("로그 폴더 열기 오류 (코드 {result})"),
+            );
+        }
+    }
     unsafe fn start(&mut self) {
         let Some(i) = self.selected else {
             return;
@@ -931,9 +1135,17 @@ impl Ui {
         e.state = State::Starting;
         e.status = "저장된 계정으로 인증 중...".into();
         e.logs.clear();
+        e.log_line_count = 0;
         e.code.clear();
         let alias = e.stored.alias.clone();
         let expected = e.stored.id;
+        let record_logs = Arc::clone(&e.record_logs);
+        let log_index = self.server_logs.len();
+        self.server_logs.push(ServerLog {
+            account: e.display_name(),
+            server: server.clone(),
+            messages: Vec::new(),
+        });
         let uptime = self.uptime.clone();
         let notify = self.notify.clone();
         let done = notify.clone();
@@ -961,7 +1173,11 @@ impl Ui {
                         connection_time.status(s);
                         notify.send(Event::Status(i, s.into()))
                     },
-                    |s| notify.send(Event::Log(i, s.into())),
+                    |s| {
+                        if record_logs.load(Ordering::Relaxed) {
+                            notify.send(Event::Log(i, log_index, s.into()));
+                        }
+                    },
                 )
                 .await
                 .map_err(|e| e.to_string())
@@ -970,23 +1186,25 @@ impl Ui {
         ));
         true
     }
-    unsafe fn events(&mut self) {
+    unsafe fn events(&mut self, limit: usize) {
         let mut changed = false;
-        for _ in 0..256 {
+        for _ in 0..limit {
             let Ok(event) = self.rx.try_recv() else { break };
             changed = true;
             let index = match &event {
-                Event::Status(i, _)
-                | Event::Log(i, _)
-                | Event::Done(i, _)
-                | Event::Code(Some(i), _, _) => Some(*i),
+                Event::Status(i, _) | Event::Done(i, _) | Event::Code(Some(i), _, _) => Some(*i),
                 _ => None,
             };
             if index.is_some_and(|i| self.entries[i].deleted) {
                 continue;
             }
             match event {
-                Event::Log(i, message) => self.entries[i].append_log(&message),
+                Event::Log(i, log_index, message) => {
+                    if !self.entries[i].deleted {
+                        self.entries[i].append_log(&message);
+                    }
+                    self.server_logs[log_index].messages.push(message);
+                }
                 Event::Status(i, s) => {
                     let e = &mut self.entries[i];
                     if s == rapidbot_afk::CONNECTED_STATUS {
@@ -1009,6 +1227,7 @@ impl Ui {
                             "브라우저에서 선택한 Microsoft 계정으로 로그인하세요.".into();
                         self.entries[i].code = message;
                     } else {
+                        copy_to_clipboard(self.notify.hwnd as HWND, &code);
                         set(self.login_status, &message);
                     }
                     if url.starts_with("https://") {
@@ -1100,12 +1319,10 @@ impl Ui {
             return;
         };
         let selected = draw.itemState & windows_sys::Win32::UI::Controls::ODS_SELECTED != 0;
-        let bg = GetSysColorBrush(if selected {
-            COLOR_HIGHLIGHT
-        } else {
-            COLOR_WINDOW
-        });
-        FillRect(draw.hDC, &draw.rcItem, bg);
+        FillRect(draw.hDC, &draw.rcItem, GetSysColorBrush(COLOR_WINDOW));
+        if selected {
+            FrameRect(draw.hDC, &draw.rcItem, GetSysColorBrush(COLOR_HIGHLIGHT));
+        }
         let brush = CreateSolidBrush(e.state.color());
         let old_brush = SelectObject(draw.hDC, brush);
         let old_pen = SelectObject(draw.hDC, GetStockObject(NULL_PEN));
@@ -1116,14 +1333,7 @@ impl Ui {
         SelectObject(draw.hDC, old_brush);
         DeleteObject(brush);
         SetBkMode(draw.hDC, TRANSPARENT as i32);
-        SetTextColor(
-            draw.hDC,
-            GetSysColor(if selected {
-                COLOR_HIGHLIGHTTEXT
-            } else {
-                COLOR_WINDOWTEXT
-            }),
-        );
+        SetTextColor(draw.hDC, GetSysColor(COLOR_WINDOWTEXT));
         let old_font = SelectObject(draw.hDC, self.font);
         let mut rect = RECT {
             left: r.left + 38,
@@ -1141,7 +1351,11 @@ impl Ui {
         );
         SelectObject(draw.hDC, old_font);
         if draw.itemState & windows_sys::Win32::UI::Controls::ODS_FOCUS != 0 {
-            DrawFocusRect(draw.hDC, &draw.rcItem);
+            let mut focus = draw.rcItem;
+            if selected {
+                InflateRect(&mut focus, -2, -2);
+            }
+            DrawFocusRect(draw.hDC, &focus);
         }
     }
 }
@@ -1256,6 +1470,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     LOGIN => ui.login(),
                     COPY => ui.copy_account(),
                     START => ui.start(),
+                    TOGGLE_LOG => ui.toggle_log(),
+                    CLEAN_LOGS => ui.clean_logs(hwnd),
+                    OPEN_LOGS => ui.open_logs(hwnd),
                     START_ALL => ui.start_all(),
                     ACCOUNTS if (w >> 16) as u32 == LBN_SELCHANGE => {
                         let i = SendMessageW(ui.list, LB_GETCURSEL, 0, 0);
@@ -1274,7 +1491,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return 1;
             }
             WAKE => {
-                ui.events();
+                ui.events(256);
                 return 0;
             }
             DELETE_REQUEST => {
@@ -1299,7 +1516,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         job.finish();
                     }
                 }
+                ui.events(usize::MAX);
                 ui.uptime.lock().unwrap().checkpoint();
+                if let Err(error) =
+                    log_dir().and_then(|dir| save_server_logs(&dir, &ui.server_logs))
+                {
+                    MessageBoxW(
+                        hwnd,
+                        wide(&error).as_ptr(),
+                        wide("로그 저장 오류").as_ptr(),
+                        MB_OK | MB_ICONERROR,
+                    );
+                    return 0;
+                }
                 KillTimer(hwnd, 2);
                 DestroyWindow(hwnd);
                 return 0;
@@ -1343,11 +1572,15 @@ pub fn run() {
             ..std::mem::zeroed()
         };
         RegisterClassExW(&wc);
+        const CONTENT_WIDTH: i32 = 730;
+        const LOG_TOP: i32 = 196;
+        const LOG_HEIGHT: i32 = 376;
+        const LOG_BOTTOM: i32 = LOG_TOP + LOG_HEIGHT;
         let mut rect = RECT {
             left: 0,
             top: 0,
-            right: 800,
-            bottom: 480,
+            right: 290 + CONTENT_WIDTH + 20,
+            bottom: LOG_BOTTOM + 188,
         };
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         AdjustWindowRect(&mut rect, style, 0);
@@ -1455,14 +1688,38 @@ pub fn run() {
         );
         windows_sys::Win32::UI::Shell::SetWindowSubclass(delete, Some(delete_button_proc), 1, 0);
         control(hwnd, "STATIC", "shift+LMB", 147, 442, 118, 24, 0, 0, font);
-        let account_label = control(hwnd, "STATIC", "", 290, 18, 490, 28, 0, 0, font);
+        control(
+            hwnd,
+            "BUTTON",
+            "로그 폴더 열기",
+            20,
+            470,
+            118,
+            36,
+            WS_TABSTOP,
+            OPEN_LOGS,
+            font,
+        );
+        control(
+            hwnd,
+            "BUTTON",
+            "로그 파일 정리",
+            147,
+            470,
+            118,
+            36,
+            WS_TABSTOP,
+            CLEAN_LOGS,
+            font,
+        );
+        let account_label = control(hwnd, "STATIC", "", 290, 18, CONTENT_WIDTH, 28, 0, 0, font);
         let server_label = control(
             hwnd,
             "STATIC",
             "서버 주소 (주소:포트 · 기본 25565)",
             290,
             65,
-            490,
+            CONTENT_WIDTH,
             24,
             0,
             0,
@@ -1474,25 +1731,52 @@ pub fn run() {
             "",
             290,
             92,
-            490,
+            CONTENT_WIDTH,
             30,
             WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
             201,
             font,
         );
         SendMessageW(server, EM_SETLIMITTEXT, 261, 0);
+        const LOG_BUTTON_WIDTH: i32 = 140;
+        const START_BUTTON_WIDTH: i32 = CONTENT_WIDTH - LOG_BUTTON_WIDTH - 8;
         let start = control(
-            hwnd, "BUTTON", "실행", 290, 140, 490, 36, WS_TABSTOP, START, font,
+            hwnd,
+            "BUTTON",
+            "실행",
+            290,
+            140,
+            START_BUTTON_WIDTH,
+            36,
+            WS_TABSTOP,
+            START,
+            font,
+        );
+        let toggle_log = control(
+            hwnd,
+            "BUTTON",
+            "로그 기록 OFF",
+            290 + START_BUTTON_WIDTH + 8,
+            140,
+            LOG_BUTTON_WIDTH,
+            36,
+            WS_TABSTOP,
+            TOGGLE_LOG,
+            font,
         );
         let status = control(
             hwnd,
             "EDIT",
             "",
             290,
-            196,
-            490,
-            96,
-            ES_READONLY as u32 | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL,
+            LOG_TOP,
+            CONTENT_WIDTH,
+            LOG_HEIGHT,
+            WS_BORDER
+                | ES_READONLY as u32
+                | ES_MULTILINE as u32
+                | ES_AUTOVSCROLL as u32
+                | WS_VSCROLL,
             204,
             font,
         );
@@ -1501,21 +1785,32 @@ pub fn run() {
             "EDIT",
             "",
             290,
-            300,
-            490,
+            LOG_BOTTOM + 8,
+            CONTENT_WIDTH,
             56,
             ES_READONLY as u32 | ES_MULTILINE as u32,
             203,
             font,
         );
-        let uptime_label = control(hwnd, "STATIC", "", 290, 358, 490, 24, 0, 0, font);
+        let uptime_label = control(
+            hwnd,
+            "STATIC",
+            "",
+            290,
+            LOG_BOTTOM + 66,
+            CONTENT_WIDTH,
+            24,
+            0,
+            0,
+            font,
+        );
         let login_status = control(
             hwnd,
             "EDIT",
             "",
             290,
-            388,
-            490,
+            LOG_BOTTOM + 96,
+            CONTENT_WIDTH,
             72,
             ES_READONLY as u32 | ES_MULTILINE as u32 | WS_VSCROLL,
             205,
@@ -1586,6 +1881,7 @@ pub fn run() {
             copy,
             delete,
             start,
+            toggle_log,
             start_all,
             account_label,
             server_label,
@@ -1600,6 +1896,7 @@ pub fn run() {
                 hwnd: hwnd as usize,
             },
             entries,
+            server_logs: Vec::new(),
             selected: None,
             login_job: None,
         });
@@ -1926,6 +2223,56 @@ mod tests {
         assert_eq!(account.status, "중지 중");
     }
     #[test]
+    fn exit_archive_keeps_all_recorded_messages_and_previous_files() {
+        let dir = std::env::temp_dir().join(format!("afk-logs-{}", uuid::Uuid::new_v4()));
+        let mut logs = [
+            ServerLog {
+                account: "first".into(),
+                server: "one.example.net:25565".into(),
+                messages: Vec::new(),
+            },
+            ServerLog {
+                account: "first".into(),
+                server: "two.example.net:25565".into(),
+                messages: Vec::new(),
+            },
+        ];
+        save_server_logs(&dir, &logs).unwrap();
+        assert!(!dir.exists());
+        logs[0].messages = (0..=MAX_LOG_LINES).map(|i| i.to_string()).collect();
+        save_server_logs(&dir, &logs).unwrap();
+        let original = std::fs::read_dir(&dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let archived: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&original).unwrap()).unwrap();
+        assert_eq!(archived.as_array().unwrap().len(), 1);
+        assert_eq!(archived[0]["account"], "first");
+        assert_eq!(archived[0]["server"], "one.example.net:25565");
+        assert_eq!(
+            archived[0]["messages"].as_array().unwrap().len(),
+            MAX_LOG_LINES + 1
+        );
+        assert_eq!(archived[0]["messages"][0], "0");
+        save_server_logs(&dir, &logs).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(original.is_file());
+        let other = dir.join("settings.json");
+        std::fs::write(&other, "{}").unwrap();
+        let subdir = dir.join(format!("123-{}.json", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&subdir).unwrap();
+        assert_eq!(clean_server_logs(&dir).unwrap(), 2);
+        assert!(!original.exists());
+        assert!(other.is_file());
+        assert!(subdir.is_dir());
+        assert_eq!(clean_server_logs(&dir).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(clean_server_logs(&dir).unwrap(), 0);
+    }
+    #[test]
     fn server_logs_are_bounded_and_do_not_change_account_state() {
         let mut account = entry("first");
         account.update_status(rapidbot_afk::CONNECTED_STATUS.into());
@@ -1933,20 +2280,26 @@ mod tests {
         assert_eq!(
             account.status_text(),
             format!(
-                "{}\r\n명령어 전송: /afk\r\nAFK enabled",
+                "{}\r\n1. 명령어 전송: /afk\r\n2. AFK enabled",
                 rapidbot_afk::CONNECTED_STATUS
             )
         );
         assert_eq!(account.state, State::Active);
         assert!(entry("second").logs.is_empty());
-        for i in 0..250 {
+        for i in 0..1_049 {
             account.append_log(&i.to_string());
         }
-        assert_eq!(account.logs.len(), 200);
+        let long_line = "가".repeat(1_000);
+        account.append_log(&long_line);
+        assert_eq!(account.logs.len(), 1_000);
         assert_eq!(account.logs.front().unwrap(), "50");
+        let text = account.status_text();
+        assert_eq!(text.lines().nth(1), Some("53. 50"));
+        assert_eq!(text.lines().count(), 1_001);
+        assert_eq!(text.lines().last().unwrap(), format!("1052. {long_line}"));
         account.state = State::Stopping;
         account.append_log("late message");
-        assert_eq!(account.logs.back().unwrap(), "249");
+        assert_eq!(account.logs.back(), Some(&long_line));
     }
     #[test]
     fn independent_account_results() {

@@ -129,11 +129,38 @@ impl Account {
 
 #[derive(Default)]
 struct Player {
+    entity_id: Option<i32>,
     position: play::Vec3,
     yaw: f32,
     pitch: f32,
     loaded: bool,
     positioned: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum PlayerMovement {
+    Position { from: play::Vec3, to: play::Vec3 },
+    Velocity(play::Vec3),
+    ExplosionKnockback(play::Vec3),
+    VehiclePosition(play::Vec3),
+}
+
+impl std::fmt::Display for PlayerMovement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (label, vector) = match self {
+            Self::Position { from, to } => {
+                return write!(
+                    f,
+                    "플레이어 이동 ({}, {}, {}) → ({}, {}, {})",
+                    from.x, from.y, from.z, to.x, to.y, to.z
+                );
+            }
+            Self::Velocity(vector) => ("플레이어 속도 갱신", vector),
+            Self::ExplosionKnockback(vector) => ("플레이어 폭발 넉백", vector),
+            Self::VehiclePosition(vector) => ("탈것 위치 보정", vector),
+        };
+        write!(f, "{label} ({}, {}, {})", vector.x, vector.y, vector.z)
+    }
 }
 impl Player {
     fn teleport(
@@ -481,6 +508,9 @@ async fn run_session(
                 target = next;
                 break;
             }
+            if let Some(movement) = session.movement.take() {
+                log(&movement.to_string());
+            }
             if session.afk_sent && !was_afk_sent {
                 log("명령어 전송: /afk");
             }
@@ -526,6 +556,7 @@ impl ChatReceipts {
 struct Session {
     state: State,
     player: Player,
+    movement: Option<PlayerMovement>,
     bundle: bool,
     bundle_count: usize,
     chat: ChatReceipts,
@@ -536,6 +567,7 @@ impl Default for Session {
         Self {
             state: State::Configuration,
             player: Player::default(),
+            movement: None,
             bundle: false,
             bundle_count: 0,
             chat: ChatReceipts::default(),
@@ -585,6 +617,9 @@ impl Session {
                             | cb::Respawn::ID
                             | cb::PlayerPosition::ID
                             | cb::PlayerRotation::ID
+                            | cb::SetEntityMotion::ID
+                            | cb::Explode::ID
+                            | cb::MoveVehicle::ID
                             | cb::ChunkBatchStart::ID
                             | cb::ChunkBatchFinished::ID
                             | cb::StartConfiguration::ID
@@ -602,6 +637,7 @@ impl Session {
         cookies: &mut Cookies,
         accept_conduct: bool,
     ) -> Result<Option<String>> {
+        self.movement = None;
         let packet = packet.borrow();
         validate(self.state, &packet)?;
         // Common packets have identical payloads but different state-specific IDs.
@@ -726,8 +762,11 @@ impl Session {
                 common!(cb, sb);
                 match packet.id {
                     cb::Login::ID => {
-                        packet.decode::<cb::Login>()?;
-                        self.player = Player::default();
+                        let login = packet.decode::<cb::Login>()?;
+                        self.player = Player {
+                            entity_id: Some(login.player_id),
+                            ..Player::default()
+                        };
                         if let Account::Online(a) = account {
                             if let Some(k) = &a.chat_keys {
                                 send(
@@ -756,8 +795,34 @@ impl Session {
                     }
                     cb::PlayerPosition::ID => {
                         let p = packet.decode::<cb::PlayerPosition>()?;
+                        let from = self.player.positioned.then_some(self.player.position);
                         let reply = self.player.teleport(&p);
                         send(conn, &reply).await?;
+                        let to = self.player.position;
+                        if let Some(from) = from.filter(|from| *from != to) {
+                            self.movement = Some(PlayerMovement::Position { from, to });
+                        }
+                    }
+                    cb::SetEntityMotion::ID => {
+                        let p = packet.decode::<cb::SetEntityMotion>()?;
+                        if self.player.entity_id == Some(p.entity_id) {
+                            self.movement = Some(PlayerMovement::Velocity(play::Vec3 {
+                                x: p.movement.x,
+                                y: p.movement.y,
+                                z: p.movement.z,
+                            }));
+                        }
+                    }
+                    cb::Explode::ID => {
+                        let p = packet.decode::<cb::Explode>()?;
+                        self.movement = p
+                            .player_knockback
+                            .filter(|vector| *vector != play::Vec3::default())
+                            .map(PlayerMovement::ExplosionKnockback);
+                    }
+                    cb::MoveVehicle::ID => {
+                        let p = packet.decode::<cb::MoveVehicle>()?;
+                        self.movement = Some(PlayerMovement::VehiclePosition(p.moving_to.position));
                     }
                     cb::PlayerRotation::ID => {
                         let p = packet.decode::<cb::PlayerRotation>()?;
@@ -829,6 +894,123 @@ impl Session {
 mod tests {
     use super::*;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn movement_packets_recognize_only_local_player_motion() {
+        use play::clientbound as cb;
+        let (mut client, mut server) = pair().await;
+        let account = Account::Offline("MovementTest".into());
+        let mut cookies = Cookies::default();
+        let from = play::Vec3 {
+            x: 1.0,
+            y: 64.0,
+            z: 2.0,
+        };
+        let to = play::Vec3 { x: 3.0, ..from };
+        let impulse = play::Vec3 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let mut session = Session {
+            state: State::Play,
+            player: Player {
+                entity_id: Some(7),
+                position: from,
+                loaded: true,
+                positioned: true,
+                ..Player::default()
+            },
+            ..Session::default()
+        };
+        let teleport = cb::PlayerPosition {
+            id: 1,
+            change: play::PositionMoveRotation {
+                position: play::Vec3 { x: 2.0, ..from },
+                delta_movement: play::Vec3::default(),
+                y_rot: 0.0,
+                x_rot: 0.0,
+            },
+            relatives: play::relative::X,
+        };
+        let motion = cb::SetEntityMotion {
+            entity_id: 7,
+            movement: play::LpVec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        };
+        let explosion = cb::Explode {
+            center: from,
+            radius: 4.0,
+            block_count: 0,
+            player_knockback: Some(impulse),
+            rest: rapidbot_buf::RemainingBytes(vec![]),
+        };
+        let cases = [
+            (raw(&teleport), Some(PlayerMovement::Position { from, to })),
+            (
+                raw(&cb::PlayerPosition {
+                    relatives: 0,
+                    change: play::PositionMoveRotation {
+                        position: to,
+                        ..teleport.change
+                    },
+                    ..teleport
+                }),
+                None,
+            ),
+            (raw(&motion), Some(PlayerMovement::Velocity(impulse))),
+            (
+                raw(&cb::SetEntityMotion {
+                    entity_id: 8,
+                    ..motion
+                }),
+                None,
+            ),
+            (
+                raw(&explosion),
+                Some(PlayerMovement::ExplosionKnockback(impulse)),
+            ),
+            (
+                raw(&cb::Explode {
+                    player_knockback: None,
+                    ..explosion
+                }),
+                None,
+            ),
+            (
+                raw(&cb::MoveVehicle {
+                    moving_to: play::PositionAndRotation {
+                        position: from,
+                        y_rot: 0.0,
+                        x_rot: 0.0,
+                    },
+                }),
+                Some(PlayerMovement::VehiclePosition(from)),
+            ),
+        ];
+        for (packet, event) in cases {
+            assert!(session.keep_payload(packet.id));
+            let is_teleport = packet.id == cb::PlayerPosition::ID;
+            session
+                .handle(&mut client, packet, &account, &mut cookies, false)
+                .await
+                .unwrap();
+            assert_eq!(session.movement, event);
+            assert_eq!(session.player.position, to);
+            if is_teleport {
+                assert_eq!(
+                    expect::<play::serverbound::AcceptTeleportation>(&mut server)
+                        .await
+                        .x,
+                    to.x
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn required_replies_survive_compressed_receive_filter() {
         tokio::time::timeout(Duration::from_secs(5), async {
